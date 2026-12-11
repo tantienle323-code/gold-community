@@ -1,0 +1,22 @@
+# Hệ thiết kế 11/12/2026: navy sâu + điểm nhấn vàng, đồng bộ app Chat.
+# Font Be Vietnam Pro được nạp và scope vào phần tử chữ trong app.py
+# (không đặt font bằng selector phổ quát để tránh phá icon Material).
+[theme]
+base = "dark"
+primaryColor = "#F2C14E"
+backgroundColor = "#060D18"
+secondaryBackgroundColor = "#0D1B2E"
+textColor = "#EDF3FA"
+linkColor = "#FFD97A"
+font = "sans serif"
+headingFont = "sans serif"
+codeFont = "monospace"
+baseFontSize = 16
+baseFontWeight = 400
+showWidgetBorder = true
+showSidebarBorder = true
+
+[theme.sidebar]
+backgroundColor = "#081426"
+secondaryBackgroundColor = "#0D1B2E"
+textColor = "#D7E3EF"

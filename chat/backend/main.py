@@ -1,0 +1,3924 @@
+import asyncio
+import base64
+import datetime
+import hashlib
+import hmac
+import json
+import logging
+import math
+import os
+import re
+import secrets
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from contextlib import asynccontextmanager
+from datetime import date, datetime as DateTime, time as datetime_time, timedelta, timezone
+from pathlib import Path
+from typing import Annotated
+
+import bcrypt
+from bson import ObjectId
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, field_validator
+from pymongo import ReturnDocument
+from pymongo.errors import DuplicateKeyError, PyMongoError
+from starlette.websockets import WebSocketDisconnected
+
+from database import (
+    database,
+    chat_state_collection,
+    friend_request_collection,
+    message_collection,
+    perspective_topic_collection,
+    user_collection,
+    world_game_collection,
+    world_memory_collection,
+    world_pet_collection,
+)
+
+logger = logging.getLogger(__name__)
+ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "").strip()
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
+AUTH_SECRET = os.getenv("AUTH_SECRET", "")
+YOUTUBE_API_KEY = os.getenv("YOUTUBE_API_KEY", "").strip()
+TOKEN_TTL_SECONDS = 12 * 60 * 60
+REFRESH_TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60
+LOGIN_RATE_LIMIT = 5
+LOGIN_RATE_WINDOW_SECONDS = 60
+# MVP tích hợp Bot Giá Vàng: ứng dụng giá vàng đẩy tín hiệu sang qua
+# POST /api/bot/gold-signal, xác thực bằng header X-Bot-Secret khớp BOT_SECRET.
+BOT_SECRET = os.getenv("BOT_SECRET", "").strip()
+GOLD_BOT_USERNAME = "goldbot"
+GOLD_BOT_DISPLAY_NAME = "Bot Giá Vàng"
+GOLD_SIGNALS_ROOM = "gold-signals"
+GOLD_SIGNAL_TYPES = {"price", "forecast", "alert"}
+# Ticker giá vàng trên thanh trên cùng của Chat (GET /api/gold/ticker):
+# lấy GC=F từ Yahoo Chart API giống src/live_price.py của app vàng,
+# cache trong bộ nhớ để nhiều người dùng không gọi Yahoo liên tục.
+GOLD_TICKER_SOURCE = "Yahoo Chart API (trễ ~10 phút)"
+GOLD_TICKER_CACHE_SECONDS = 30
+# Việt Nam không có giờ mùa hè nên UTC+7 cố định tương đương Asia/Bangkok,
+# tránh phụ thuộc gói tzdata của zoneinfo trên Windows.
+VN_TIMEZONE = timezone(timedelta(hours=7), "Asia/Bangkok")
+_gold_ticker_cache: dict = {"fetched_at": 0.0, "payload": None}
+FRONTEND_DIR = Path(__file__).resolve().parent.parent / "chat-app"
+UPLOAD_DIR = Path(__file__).resolve().parent / "uploads"
+MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+bearer_scheme = HTTPBearer(auto_error=False)
+
+if not AUTH_SECRET:
+    if os.getenv("ENVIRONMENT", "").lower() == "production":
+        raise RuntimeError("AUTH_SECRET must be configured before production startup.")
+    AUTH_SECRET = secrets.token_urlsafe(48)
+    logger.warning("AUTH_SECRET is not configured; sessions will expire when the server restarts.")
+elif len(AUTH_SECRET.encode("utf-8")) < 32:
+    raise RuntimeError("AUTH_SECRET must be at least 32 bytes.")
+
+if bool(ADMIN_USERNAME) != bool(ADMIN_PASSWORD):
+    raise RuntimeError("Set both ADMIN_USERNAME and ADMIN_PASSWORD to enable the admin account.")
+if ADMIN_USERNAME and not re.fullmatch(r"[A-Za-z0-9_.-]{3,30}", ADMIN_USERNAME):
+    raise RuntimeError("ADMIN_USERNAME must use 3-30 letters, numbers, dots, dashes or underscores.")
+if ADMIN_PASSWORD and (len(ADMIN_PASSWORD) < 8 or len(ADMIN_PASSWORD.encode("utf-8")) > 72):
+    raise RuntimeError("ADMIN_PASSWORD must be between 8 and 72 UTF-8 bytes.")
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    try:
+        await user_collection.create_index("username", unique=True)
+        await user_collection.create_index("phone", unique=True, sparse=True)
+        await friend_request_collection.create_index(
+            [("sender", 1), ("recipient", 1)], unique=True
+        )
+        await message_collection.create_index([("room", 1), ("_id", -1)])
+        await message_collection.create_index([("room", 1), ("sender", 1), ("_id", -1)])
+        await world_pet_collection.create_index("room", unique=True)
+        if ADMIN_USERNAME:
+            admin = await user_collection.find_one({"username": ADMIN_USERNAME})
+            if not admin:
+                await user_collection.insert_one({
+                    "username": ADMIN_USERNAME,
+                    "password": hash_password(ADMIN_PASSWORD),
+                    "created_at": datetime.datetime.now(datetime.timezone.utc),
+                })
+                logger.info("Created the configured admin account.")
+        try:
+            await ensure_gold_bot_account()
+        except Exception:
+            # Bot còn được tạo lười ở lần tín hiệu đầu tiên; không chặn khởi động.
+            logger.warning("Could not initialize the gold bot account at startup.", exc_info=True)
+    except PyMongoError:
+        logger.exception("Could not initialize the database.")
+        raise
+    yield
+
+
+app = FastAPI(title="Realtime Chat", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        origin.strip()
+        for origin in os.getenv(
+            "CORS_ORIGINS",
+            "http://localhost:8000,http://127.0.0.1:8000,http://localhost:5500,http://127.0.0.1:5500",
+        ).split(",")
+        if origin.strip()
+    ],
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "DELETE"],
+    allow_headers=["Authorization", "Content-Type", "X-Bot-Secret"],
+)
+
+
+def hash_password(password: str) -> str:
+    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+
+
+def verify_password(plain_password: str, hashed_password: str) -> bool:
+    try:
+        return bcrypt.checkpw(plain_password.encode("utf-8"), hashed_password.encode("utf-8"))
+    except (ValueError, TypeError):
+        return False
+
+
+def _encode_part(value: bytes) -> str:
+    return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
+
+
+def _create_token(username: str, token_type: str, ttl_seconds: int) -> str:
+    now = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+    payload = _encode_part(json.dumps(
+        {"sub": username, "iat": now, "exp": now + ttl_seconds, "typ": token_type},
+        separators=(",", ":"),
+    ).encode("utf-8"))
+    signature = _encode_part(hmac.new(AUTH_SECRET.encode("utf-8"), payload.encode("ascii"), hashlib.sha256).digest())
+    return f"{payload}.{signature}"
+
+
+def create_access_token(username: str) -> str:
+    return _create_token(username, "access", TOKEN_TTL_SECONDS)
+
+
+def create_refresh_token(username: str) -> str:
+    return _create_token(username, "refresh", REFRESH_TOKEN_TTL_SECONDS)
+
+
+def _decode_token(token: str, expected_type: str | None) -> str:
+    try:
+        payload, supplied_signature = token.split(".", 1)
+        expected_signature = _encode_part(
+            hmac.new(AUTH_SECRET.encode("utf-8"), payload.encode("ascii"), hashlib.sha256).digest()
+        )
+        if not hmac.compare_digest(supplied_signature, expected_signature):
+            raise ValueError("Invalid token signature")
+        padded_payload = payload + "=" * (-len(payload) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(padded_payload).decode("utf-8"))
+        if not isinstance(claims, dict):
+            raise ValueError("Invalid token claims")
+        # Token cũ (trước nâng cấp) không có claim "typ": vẫn chấp nhận làm access token.
+        token_type = claims.get("typ", "access")
+        if expected_type is not None and token_type != expected_type:
+            raise ValueError("Wrong token type")
+        if not isinstance(claims.get("sub"), str) or claims.get("exp", 0) <= int(
+            datetime.datetime.now(datetime.timezone.utc).timestamp()
+        ):
+            raise ValueError("Expired or invalid token")
+        return claims["sub"]
+    except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=401, detail="Phiên đăng nhập không hợp lệ hoặc đã hết hạn.") from exc
+
+
+def decode_access_token(token: str) -> str:
+    return _decode_token(token, "access")
+
+
+def decode_refresh_token(token: str) -> str:
+    return _decode_token(token, "refresh")
+
+
+class RefreshTokenSchema(BaseModel):
+    refresh_token: str = Field(min_length=10, max_length=4096)
+
+
+# Giới hạn đăng nhập sai: tối đa LOGIN_RATE_LIMIT lần sai trong cửa sổ trượt.
+login_failure_events: dict[str, list[float]] = {}
+login_failure_lock = asyncio.Lock()
+
+
+async def login_is_rate_limited(username: str) -> bool:
+    now = time.monotonic()
+    async with login_failure_lock:
+        recent = [
+            ts for ts in login_failure_events.get(username, [])
+            if now - ts < LOGIN_RATE_WINDOW_SECONDS
+        ]
+        login_failure_events[username] = recent
+        return len(recent) >= LOGIN_RATE_LIMIT
+
+
+async def record_login_failure(username: str) -> None:
+    now = time.monotonic()
+    async with login_failure_lock:
+        recent = [
+            ts for ts in login_failure_events.get(username, [])
+            if now - ts < LOGIN_RATE_WINDOW_SECONDS
+        ]
+        recent.append(now)
+        login_failure_events[username] = recent
+
+
+async def clear_login_failures(username: str) -> None:
+    async with login_failure_lock:
+        login_failure_events.pop(username, None)
+
+
+class AuthSchema(BaseModel):
+    username: str = Field(min_length=3, max_length=30)
+    password: str = Field(min_length=8, max_length=72)
+
+    @field_validator("username")
+    @classmethod
+    def validate_username(cls, value: str) -> str:
+        value = value.strip()
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{3,30}", value):
+            raise ValueError("Tài khoản chỉ được chứa chữ, số, dấu chấm, gạch ngang và gạch dưới.")
+        return value
+
+    @field_validator("password")
+    @classmethod
+    def validate_password_length(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > 72:
+            raise ValueError("Mật khẩu không được dài quá 72 byte.")
+        return value
+
+
+def normalize_phone_number(value: str) -> str:
+    value = value.strip()
+    compact = re.sub(r"[\s().-]", "", value)
+    if compact.startswith("00"):
+        compact = f"+{compact[2:]}"
+    if compact.startswith("+"):
+        digits = compact[1:]
+    else:
+        digits = compact
+        if digits.startswith("0"):
+            digits = f"84{digits[1:]}"
+        elif len(digits) in {9, 10}:
+            digits = f"84{digits}"
+        elif digits.startswith("84"):
+            pass
+        else:
+            raise ValueError("Nhập số Việt Nam bắt đầu bằng 0 hoặc số quốc tế bắt đầu bằng +.")
+    if not digits.isdigit() or not 8 <= len(digits) <= 15 or digits.startswith("0"):
+        raise ValueError("Số điện thoại không hợp lệ.")
+    return f"+{digits}"
+
+
+class RegisterSchema(AuthSchema):
+    phone: str = Field(min_length=8, max_length=24)
+
+    @field_validator("phone")
+    @classmethod
+    def validate_phone(cls, value: str) -> str:
+        return normalize_phone_number(value)
+
+
+class UpdateProfileSchema(BaseModel):
+    bio: str = Field(default="", max_length=160)
+    avatar_url: str = Field(default="", max_length=2048)
+    phone: str = Field(default="", max_length=24)
+
+    @field_validator("avatar_url")
+    @classmethod
+    def validate_avatar_url(cls, value: str) -> str:
+        value = value.strip()
+        uploaded_image = re.fullmatch(
+            r"/uploads/[a-f0-9]{32}\.(?:jpe?g|png|gif|webp)",
+            value,
+            flags=re.IGNORECASE,
+        )
+        if value and not value.startswith(("https://", "http://")) and not uploaded_image:
+            raise ValueError("Ảnh đại diện phải dùng địa chỉ HTTP hoặc HTTPS.")
+        return value
+
+    @field_validator("phone")
+    @classmethod
+    def validate_phone(cls, value: str) -> str:
+        return normalize_phone_number(value) if value.strip() else ""
+
+
+class FriendRequestSchema(BaseModel):
+    phone: str = Field(min_length=8, max_length=24)
+
+    @field_validator("phone")
+    @classmethod
+    def validate_phone(cls, value: str) -> str:
+        return normalize_phone_number(value)
+
+
+class ResetPasswordSchema(BaseModel):
+    new_password: str = Field(min_length=8, max_length=72)
+
+    @field_validator("new_password")
+    @classmethod
+    def validate_password_length(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > 72:
+            raise ValueError("Mật khẩu không được dài quá 72 byte.")
+        return value
+
+
+class WorldMemorySchema(BaseModel):
+    title: str = Field(min_length=1, max_length=80)
+    note: str = Field(default="", max_length=500)
+    message_id: str | None = None
+
+    @field_validator("title")
+    @classmethod
+    def validate_title(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Kỷ niệm cần có tiêu đề.")
+        return value
+
+    @field_validator("note")
+    @classmethod
+    def normalize_note(cls, value: str) -> str:
+        return value.strip()
+
+
+class SharedPetCreateSchema(BaseModel):
+    name: str = Field(min_length=1, max_length=24)
+    species: str = Field(pattern=r"^(cat|dog|rabbit|dragon|capybara)$")
+    timezone_offset_minutes: int = Field(default=0, ge=-840, le=840)
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Thú cưng cần có tên.")
+        return value
+
+
+class SharedPetActionSchema(BaseModel):
+    action: str = Field(pattern=r"^(feed|play|pet|groom)$")
+    timezone_offset_minutes: int = Field(default=0, ge=-840, le=840)
+
+
+class GroupCreateSchema(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    members: list[str] = Field(min_length=1, max_length=49)
+
+    @field_validator("name")
+    @classmethod
+    def normalize_name(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Tên nhóm không được để trống.")
+        return value
+
+    @field_validator("members")
+    @classmethod
+    def validate_members(cls, values: list[str]) -> list[str]:
+        for username in values:
+            if not re.fullmatch(r"[A-Za-z0-9_.-]{3,30}", username):
+                raise ValueError("Danh sách thành viên có tài khoản không hợp lệ.")
+        return values
+
+
+class PerspectiveTopicSchema(BaseModel):
+    title: str = Field(min_length=1, max_length=100)
+    situation: str = Field(min_length=1, max_length=2000)
+    initial_thought: str = Field(min_length=1, max_length=1000)
+
+    @field_validator("title", "situation", "initial_thought")
+    @classmethod
+    def normalize_required_text(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Thông tin không được để trống.")
+        return value
+
+
+class PerspectiveResponseSchema(BaseModel):
+    answer: str = Field(min_length=1, max_length=2000)
+    assumption: str = Field(default="", max_length=500)
+    direction: str = Field(default="", max_length=100)
+
+    @field_validator("answer")
+    @classmethod
+    def normalize_required_answer(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Câu trả lời không được để trống.")
+        return value
+
+    @field_validator("assumption", "direction")
+    @classmethod
+    def normalize_response_text(cls, value: str) -> str:
+        return value.strip()
+
+
+class PinnedRoomSchema(BaseModel):
+    room: str = Field(min_length=1, max_length=100)
+    pinned: bool
+
+
+class GoldSignalSchema(BaseModel):
+    """Tín hiệu do ứng dụng giá vàng đẩy sang qua bot (MVP tích hợp)."""
+
+    type: str
+    title: str = Field(min_length=1, max_length=200)
+    body: str = Field(min_length=1, max_length=2000)
+    room: str = GOLD_SIGNALS_ROOM
+    source: str = "gold-app"
+
+    @field_validator("type")
+    @classmethod
+    def validate_signal_type(cls, value: str) -> str:
+        value = value.strip().lower()
+        if value not in GOLD_SIGNAL_TYPES:
+            raise ValueError("Loại tín hiệu không được hỗ trợ.")
+        return value
+
+    @field_validator("title", "body")
+    @classmethod
+    def strip_signal_text(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Nội dung tín hiệu không được để trống.")
+        return value
+
+
+
+class PollCreateSchema(BaseModel):
+    """Bình chọn trong phòng chat (ví dụ: dự đoán giá vàng tăng/giảm)."""
+
+    question: str = Field(min_length=1, max_length=200)
+    options: list[str] = Field(min_length=2, max_length=6)
+
+    @field_validator("question")
+    @classmethod
+    def normalize_question(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Câu hỏi bình chọn không được để trống.")
+        return value
+
+    @field_validator("options")
+    @classmethod
+    def normalize_options(cls, values: list[str]) -> list[str]:
+        cleaned = [value.strip() for value in values]
+        if any(not value or len(value) > 80 for value in cleaned):
+            raise ValueError("Mỗi lựa chọn phải có từ 1 đến 80 ký tự.")
+        if len({value.casefold() for value in cleaned}) != len(cleaned):
+            raise ValueError("Các lựa chọn bình chọn không được trùng nhau.")
+        return cleaned
+
+
+class PollVoteSchema(BaseModel):
+    option_id: str = Field(min_length=1, max_length=20)
+
+
+class ForwardMessageSchema(BaseModel):
+    message_id: str = Field(min_length=1, max_length=64)
+    target_room: str = Field(min_length=1, max_length=100)
+
+
+PERSPECTIVE_ROLES = (
+    ("Người trong cuộc", "Hãy suy nghĩ như người đang trực tiếp đối mặt tình huống."),
+    ("Gia đình", "Hãy nhìn vấn đề từ góc độ gia đình và những người thân."),
+    ("Tài chính", "Hãy cân nhắc thu nhập, chi phí và sự ổn định tài chính."),
+    ("Rủi ro bị bỏ sót", "Hãy tìm những rủi ro hoặc hệ quả mà mọi người chưa nhận thấy."),
+    ("Học tập & mục tiêu", "Hãy đặt việc học và mục tiêu cá nhân ở góc nhìn trung tâm."),
+    ("Cơ hội dài hạn", "Hãy cân nhắc cơ hội và ảnh hưởng trong dài hạn."),
+    ("Người bạn thân", "Hãy nhìn vấn đề như một người bạn thân muốn lắng nghe và hỗ trợ."),
+)
+
+
+COMMON_WORDS = {
+    "những", "trong", "được", "không", "người", "mình", "chúng", "với", "của",
+    "một", "các", "đang", "này", "đó", "thì", "là", "và", "hay", "nếu", "khi",
+    "cần", "nên", "phải", "sẽ", "có", "cho", "để", "về", "đến", "từ", "theo",
+    "việc", "hơn", "cũng", "rằng", "vì", "tôi", "em", "anh", "chị", "bạn",
+}
+MESSAGE_REACTIONS = {"👍", "❤️", "😂", "😮", "😢", "🙏"}
+MESSAGE_RATE_LIMIT = 8
+MESSAGE_RATE_WINDOW_SECONDS = 10
+message_rate_events: dict[tuple[str, str], list[float]] = {}
+message_rate_lock = asyncio.Lock()
+
+
+def chat_room_state_id(username: str, room: str) -> str:
+    return hashlib.sha256(f"{username}\0{room}".encode("utf-8")).hexdigest()
+
+
+async def available_chat_rooms(username: str, pinned_rooms: list[str]) -> list[str]:
+    try:
+        users = await user_collection.find(
+            {"username": {"$ne": username}}, {"username": 1, "_id": 0}
+        ).to_list(length=5000)
+        groups = await database["groups"].find(
+            {"members": username}, {"_id": 1}
+        ).to_list(length=500)
+        active_rooms = await message_collection.distinct(
+            "room", {"sender": {"$ne": username}}
+        )
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải trạng thái cuộc trò chuyện.") from exc
+    private_rooms = {
+        private_room_id(username, user["username"])
+        for user in users
+    }
+    group_rooms = {group["_id"] for group in groups}
+    known_rooms = private_rooms | group_rooms | {GOLD_SIGNALS_ROOM}
+    return list(
+        (set(active_rooms) & known_rooms)
+        | (set(pinned_rooms) & known_rooms)
+    )
+
+
+async def allow_chat_message(room: str, username: str) -> bool:
+    now = time.monotonic()
+    key = (room, username)
+    async with message_rate_lock:
+        recent = [
+            timestamp
+            for timestamp in message_rate_events.get(key, [])
+            if now - timestamp < MESSAGE_RATE_WINDOW_SECONDS
+        ]
+        if len(recent) >= MESSAGE_RATE_LIMIT:
+            message_rate_events[key] = recent
+            return False
+        recent.append(now)
+        message_rate_events[key] = recent
+        if len(message_rate_events) > 5000:
+            for stale_key in [
+                event_key for event_key, events in message_rate_events.items()
+                if not events or now - events[-1] >= MESSAGE_RATE_WINDOW_SECONDS
+            ]:
+                message_rate_events.pop(stale_key, None)
+    return True
+
+
+def build_message_reaction_summary(reactions: dict) -> list[dict[str, object]]:
+    grouped: dict[str, list[str]] = {}
+    for reaction in reactions.values():
+        emoji = reaction.get("emoji")
+        username = reaction.get("username")
+        if emoji in MESSAGE_REACTIONS and isinstance(username, str):
+            grouped.setdefault(emoji, []).append(username)
+    return [
+        {"emoji": emoji, "count": len(usernames), "users": sorted(usernames)}
+        for emoji, usernames in sorted(grouped.items())
+    ]
+
+
+MENTION_PATTERN = re.compile(r"(?<![A-Za-z0-9_.-])@([A-Za-z0-9_.-]{3,30})")
+
+
+def extract_mentions(content: str) -> list[str]:
+    """Lấy danh sách @username được nhắc trong tin nhắn (không trùng, giữ thứ tự)."""
+    mentions: list[str] = []
+    for match in MENTION_PATTERN.finditer(content or ""):
+        username = match.group(1).rstrip(".-")
+        if len(username) >= 3 and username not in mentions:
+            mentions.append(username)
+    return mentions[:20]
+
+
+def present_poll(poll: dict | None) -> dict | None:
+    """Chuẩn hóa dữ liệu bình chọn để gửi cho frontend kèm tổng phiếu."""
+    if not isinstance(poll, dict):
+        return None
+    raw_votes = poll.get("votes") if isinstance(poll.get("votes"), dict) else {}
+    # Phiếu lưu theo khóa băm (username có thể chứa dấu chấm) giống reactions.
+    votes = {
+        vote["username"]: vote["option_id"]
+        for vote in raw_votes.values()
+        if isinstance(vote, dict) and vote.get("username") and vote.get("option_id")
+    }
+    options = []
+    for option in poll.get("options", []):
+        if not isinstance(option, dict) or not option.get("id"):
+            continue
+        voters = sorted(user for user, choice in votes.items() if choice == option["id"])
+        options.append({
+            "id": option["id"],
+            "text": option.get("text", ""),
+            "votes": len(voters),
+            "voters": voters,
+        })
+    return {
+        "question": poll.get("question", ""),
+        "options": options,
+        "votes": votes,
+        "total_votes": sum(option["votes"] for option in options),
+        "closed": bool(poll.get("closed")),
+        "created_by": poll.get("created_by", ""),
+    }
+
+
+def present_message(message: dict) -> dict:
+    """Chuẩn hóa một tin nhắn trước khi trả qua API/WebSocket."""
+    if isinstance(message.get("_id"), ObjectId):
+        message["_id"] = str(message["_id"])
+    if isinstance(message.get("created_at"), datetime.datetime):
+        message["created_at"] = message["created_at"].isoformat()
+    reactions = message.get("reactions", {})
+    message["reactions"] = (
+        build_message_reaction_summary(reactions) if isinstance(reactions, dict) else reactions
+    )
+    message["is_pinned"] = bool(message.get("is_pinned"))
+    if message.get("poll"):
+        message["poll"] = present_poll(message["poll"])
+    return message
+
+
+def assign_perspective_roles(members: list[str]) -> dict[str, dict[str, str]]:
+    roles = list(PERSPECTIVE_ROLES)
+    secrets.SystemRandom().shuffle(roles)
+    assignments = {}
+    for index, member in enumerate(members):
+        role_name, prompt = roles[index % len(roles)]
+        if index >= len(roles):
+            role_name = f"{role_name} ({index // len(roles) + 1})"
+        assignments[member] = {"name": role_name, "prompt": prompt}
+    return assignments
+
+
+def perspective_response_key(username: str) -> str:
+    return hashlib.sha256(username.encode("utf-8")).hexdigest()
+
+
+def build_perspective_map(
+    responses: dict[str, dict[str, str]],
+    roles: dict[str, dict[str, str]],
+) -> dict:
+    directions: dict[str, dict] = {}
+    word_counts: dict[str, int] = {}
+    for username, response in responses.items():
+        direction = response.get("direction", "").strip()
+        if direction:
+            normalized = direction.casefold()
+            direction_group = directions.setdefault(normalized, {"label": direction, "roles": []})
+            direction_group["roles"].append(roles[username]["name"])
+        answer_words = {
+            word.casefold()
+            for word in re.findall(r"[^\W_]+", response.get("answer", ""), flags=re.UNICODE)
+            if len(word) > 2 and word.casefold() not in COMMON_WORDS
+        }
+        for word in answer_words:
+            word_counts[word] = word_counts.get(word, 0) + 1
+
+    return {
+        "common_words": [
+            {"word": word, "count": count}
+            for word, count in sorted(
+                word_counts.items(), key=lambda item: (-item[1], item[0])
+            )
+            if count > 1
+        ][:8],
+        "directions": list(directions.values()),
+    }
+
+
+async def require_perspective_group(group_id: str, username: str) -> dict:
+    try:
+        group = await database["groups"].find_one(
+            {"_id": group_id, "members": username}
+        )
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể xác thực thành viên nhóm.") from exc
+    if not group:
+        raise HTTPException(status_code=404, detail="Không tìm thấy nhóm hoặc bạn không thuộc nhóm này.")
+    return group
+
+
+def present_perspective_topic(topic: dict, username: str) -> dict:
+    responses = topic.get("responses", {})
+    response_key = perspective_response_key(username)
+    revealed = topic.get("status") == "revealed"
+    result = {
+        "id": topic["_id"],
+        "title": topic["title"],
+        "situation": topic["situation"],
+        "creator": topic["creator"],
+        "status": topic["status"],
+        "member_count": len(topic["members"]),
+        "submitted_count": len(responses),
+        "own_role": topic["roles"].get(username),
+        "own_submitted": response_key in responses,
+        "created_at": topic["created_at"].isoformat(),
+    }
+    if revealed:
+        perspectives = [
+            {
+                "username": member,
+                "role": topic["roles"][member]["name"],
+                **responses[perspective_response_key(member)],
+            }
+            for member in topic["members"]
+            if perspective_response_key(member) in responses
+        ]
+        perspectives.sort(key=lambda perspective: perspective["role"])
+        result["initial_thought"] = topic["initial_thought"]
+        result["perspectives"] = perspectives
+        visible_responses = {
+            member: responses[perspective_response_key(member)]
+            for member in topic["members"]
+            if perspective_response_key(member) in responses
+        }
+        result["map"] = build_perspective_map(visible_responses, topic["roles"])
+    elif username == topic["creator"]:
+        result["initial_thought"] = topic["initial_thought"]
+    if not revealed and response_key in responses:
+        result["own_response"] = responses[response_key]
+    return result
+
+
+WORLD_STAGES = (
+    (0, "Bến gặp gỡ", "Một thế giới nhỏ bắt đầu từ cuộc trò chuyện của hai bạn.", "🏝️"),
+    (10, "Con đường chung", "Mỗi lần ghé thăm lại mở thêm một lối đi.", "🛤️"),
+    (30, "Quán quen", "Hai bạn đã có một góc thân thuộc của riêng mình.", "☕"),
+    (75, "Vườn kỷ niệm", "Những kỷ niệm được lưu lại đang làm khu vườn lớn lên.", "🌳"),
+    (150, "Thành phố đôi", "Một thế giới đầy dấu ấn chung đã thành hình.", "🏙️"),
+)
+
+
+def build_world_progress(message_count: int, memory_count: int, game_count: int) -> dict:
+    score = message_count + memory_count * 10 + game_count * 15
+    stage_index = max(
+        index for index, (threshold, _, _, _) in enumerate(WORLD_STAGES)
+        if score >= threshold
+    )
+    threshold, name, description, landmark = WORLD_STAGES[stage_index]
+    next_threshold = (
+        WORLD_STAGES[stage_index + 1][0]
+        if stage_index + 1 < len(WORLD_STAGES)
+        else None
+    )
+    progress = 100 if next_threshold is None else round(
+        (score - threshold) / (next_threshold - threshold) * 100
+    )
+    return {
+        "level": stage_index + 1,
+        "name": name,
+        "description": description,
+        "landmark": landmark,
+        "score": score,
+        "next_threshold": next_threshold,
+        "progress": progress,
+    }
+
+
+PET_SPECIES = {
+    "cat": {"emoji": "🐱", "label": "Mèo"},
+    "dog": {"emoji": "🐶", "label": "Cún"},
+    "rabbit": {"emoji": "🐰", "label": "Thỏ"},
+    "dragon": {"emoji": "🐲", "label": "Rồng"},
+    "capybara": {"emoji": "🐹", "label": "Capybara"},
+}
+PET_ACTIONS = {
+    "feed": {
+        "experience": 5,
+        "affection": 0,
+        "message": "vừa được cho ăn ngon",
+        "needs": {"hunger": 45, "happiness": 5},
+    },
+    "play": {
+        "experience": 8,
+        "affection": 1,
+        "message": "đang vui vẻ chơi đùa",
+        "needs": {"hunger": -5, "energy": -16, "happiness": 25, "cleanliness": -6},
+    },
+    "pet": {
+        "experience": 3,
+        "affection": 1,
+        "message": "được vuốt ve âu yếm",
+        "needs": {"happiness": 12, "energy": 4},
+    },
+    "groom": {
+        "experience": 5,
+        "affection": 1,
+        "message": "vừa được chải chuốt",
+        "needs": {"cleanliness": 35, "happiness": 4},
+    },
+}
+PET_ACTION_COOLDOWN_SECONDS = 5
+PET_NEED_DEFAULTS = {
+    "hunger": 85.0,
+    "energy": 80.0,
+    "happiness": 75.0,
+    "cleanliness": 90.0,
+}
+
+
+def advance_shared_pet(
+    pet: dict,
+    now: datetime.datetime,
+    timezone_offset_minutes: int | None = None,
+) -> dict:
+    updated = dict(pet)
+    timezone_offset_minutes = pet.get(
+        "timezone_offset_minutes",
+        timezone_offset_minutes if timezone_offset_minutes is not None else 0,
+    )
+    updated["timezone_offset_minutes"] = timezone_offset_minutes
+    last_updated = pet.get("last_updated") or pet.get("created_at") or now
+    if last_updated.tzinfo is None:
+        last_updated = last_updated.replace(tzinfo=datetime.timezone.utc)
+    elapsed_seconds = max(0, (now - last_updated).total_seconds())
+    needs = {
+        key: float(pet.get(key, value))
+        for key, value in PET_NEED_DEFAULTS.items()
+    }
+
+    if elapsed_seconds > 30 * 24 * 60 * 60:
+        local_now = now - datetime.timedelta(minutes=timezone_offset_minutes)
+        needs.update({
+            "hunger": 10.0,
+            "energy": 85.0 if local_now.hour >= 22 or local_now.hour < 7 else 55.0,
+            "happiness": 25.0,
+            "cleanliness": 35.0,
+        })
+    else:
+        cursor = last_updated
+        while cursor < now:
+            step_end = min(now, cursor + datetime.timedelta(minutes=15))
+            hours = (step_end - cursor).total_seconds() / 3600
+            midpoint = cursor + (step_end - cursor) / 2 - datetime.timedelta(
+                minutes=timezone_offset_minutes
+            )
+            sleeping = midpoint.hour >= 22 or midpoint.hour < 7
+            needs["hunger"] = max(10, needs["hunger"] - 0.9 * hours)
+            needs["cleanliness"] = max(35, needs["cleanliness"] - 0.22 * hours)
+            if sleeping:
+                needs["energy"] = min(100, needs["energy"] + 4 * hours)
+            else:
+                needs["energy"] = max(20, needs["energy"] - 1.6 * hours)
+                needs["happiness"] = max(25, needs["happiness"] - 0.45 * hours)
+            cursor = step_end
+
+    updated.update({key: round(value, 1) for key, value in needs.items()})
+    updated["last_updated"] = now
+    local_now = now - datetime.timedelta(minutes=timezone_offset_minutes)
+    updated["sleeping"] = (
+        local_now.hour >= 22 or local_now.hour < 7 or needs["energy"] <= 22
+    )
+    if updated["sleeping"]:
+        updated["mood"] = "đang ngủ ngon, bé không cần được đánh thức đâu"
+    elif needs["hunger"] < 30:
+        updated["mood"] = "hơi đói rồi, nhưng vẫn ổn và đang chờ bữa ăn"
+    elif needs["energy"] < 35:
+        updated["mood"] = "đang thư giãn để lấy lại năng lượng"
+    elif needs["cleanliness"] < 45:
+        updated["mood"] = "muốn được chải chuốt một chút"
+    elif needs["happiness"] < 40:
+        updated["mood"] = "đang tò mò chờ hai bạn chơi cùng"
+    else:
+        updated["mood"] = "khỏe khoắn, tò mò và sẵn sàng chơi"
+    updated["activity"] = (
+        "sleeping" if updated["sleeping"] else
+        "playful" if needs["happiness"] >= 75 and needs["energy"] >= 45 else
+        "resting" if needs["energy"] < 45 else
+        "curious"
+    )
+    return updated
+
+
+def apply_shared_pet_action(
+    pet: dict,
+    action_name: str,
+    now: datetime.datetime,
+    timezone_offset_minutes: int,
+) -> dict:
+    updated = advance_shared_pet(pet, now, timezone_offset_minutes)
+    for need, change in PET_ACTIONS[action_name]["needs"].items():
+        updated[need] = round(max(0, min(100, updated[need] + change)), 1)
+    updated["last_action"] = action_name
+    updated["last_action_at"] = now
+    updated["last_updated"] = now
+    return advance_shared_pet(updated, now, timezone_offset_minutes)
+
+
+def present_shared_pet(
+    pet: dict | None,
+    now: datetime.datetime | None = None,
+    timezone_offset_minutes: int | None = None,
+) -> dict | None:
+    if not pet:
+        return None
+    pet = advance_shared_pet(
+        pet,
+        now or datetime.datetime.now(datetime.timezone.utc),
+        timezone_offset_minutes,
+    )
+    species = PET_SPECIES[pet["species"]]
+    experience = pet.get("experience", 0)
+    return {
+        "name": pet["name"],
+        "species": pet["species"],
+        "species_label": species["label"],
+        "emoji": species["emoji"],
+        "level": min(10, experience // 50 + 1),
+        "experience": experience,
+        "experience_in_level": experience % 50 if experience < 450 else 50,
+        "affection": pet.get("affection", 0),
+        "interactions": pet.get("interactions", 0),
+        "last_action": pet.get("last_action", ""),
+        "needs": {
+            "hunger": pet["hunger"],
+            "energy": pet["energy"],
+            "happiness": pet["happiness"],
+            "cleanliness": pet["cleanliness"],
+        },
+        "mood": pet["mood"],
+        "activity": pet["activity"],
+        "sleeping": pet["sleeping"],
+        "as_of": pet["last_updated"].isoformat(),
+        "created_by": pet["created_by"],
+        "created_at": pet["created_at"].isoformat(),
+    }
+
+
+async def get_current_username(
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
+) -> str:
+    if not credentials:
+        raise HTTPException(status_code=401, detail="Vui lòng đăng nhập.")
+    username = decode_access_token(credentials.credentials)
+    try:
+        if not await user_collection.find_one({"username": username}, {"_id": 1}):
+            raise HTTPException(status_code=401, detail="Tài khoản không còn tồn tại.")
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể kết nối cơ sở dữ liệu.") from exc
+    return username
+
+
+async def require_admin(username: Annotated[str, Depends(get_current_username)]) -> str:
+    if not ADMIN_USERNAME or not ADMIN_PASSWORD:
+        raise HTTPException(status_code=503, detail="Admin chưa được cấu hình trên máy chủ.")
+    if not hmac.compare_digest(username, ADMIN_USERNAME):
+        raise HTTPException(status_code=403, detail="Bạn không có quyền quản trị.")
+    return username
+
+
+def private_room_id(username_a: str, username_b: str) -> str:
+    first, second = sorted((username_a, username_b))
+    return f"chat_{first}_{second}"
+
+
+async def is_room_member(room: str, username: str) -> bool:
+    if room == GOLD_SIGNALS_ROOM:
+        # Phòng tín hiệu giá vàng là phòng công khai: mọi tài khoản đã đăng ký
+        # đều vào được (endpoint WebSocket còn kiểm tra tài khoản tồn tại).
+        return True
+    if room.startswith("group_"):
+        try:
+            return await database["groups"].find_one(
+                {"_id": room, "members": username}, {"_id": 1}
+            ) is not None
+        except PyMongoError as exc:
+            raise HTTPException(status_code=503, detail="Không thể xác thực thành viên nhóm.") from exc
+    try:
+        users = await user_collection.find(
+            {"username": {"$ne": username}}, {"username": 1, "_id": 0}
+        ).to_list(length=5000)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể kết nối cơ sở dữ liệu.") from exc
+    return any(private_room_id(username, user["username"]) == room for user in users)
+
+
+@app.get("/api/health")
+async def health():
+    try:
+        await user_collection.database.command("ping")
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể kết nối cơ sở dữ liệu.") from exc
+    return {"status": "ok"}
+
+
+def fetch_youtube_search_results(query: str) -> list[dict[str, str]]:
+    params = urllib.parse.urlencode({
+        "key": YOUTUBE_API_KEY,
+        "part": "snippet",
+        "type": "video",
+        "maxResults": 10,
+        "safeSearch": "moderate",
+        "q": query,
+    })
+    request = urllib.request.Request(
+        f"https://www.googleapis.com/youtube/v3/search?{params}",
+        headers={"Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=8) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as exc:
+        logger.warning("YouTube search API returned HTTP %s.", exc.code)
+        raise HTTPException(status_code=502, detail="YouTube hiện không thể tìm kiếm video.") from exc
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        logger.warning("YouTube search request failed (%s).", type(exc).__name__)
+        raise HTTPException(status_code=502, detail="Không thể kết nối dịch vụ tìm kiếm YouTube.") from exc
+
+    results = []
+    if not isinstance(payload, dict) or not isinstance(payload.get("items", []), list):
+        raise HTTPException(status_code=502, detail="YouTube trả về kết quả tìm kiếm không hợp lệ.")
+    for item in payload.get("items", []):
+        if not isinstance(item, dict):
+            continue
+        item_id = item.get("id", {})
+        snippet = item.get("snippet", {})
+        if not isinstance(item_id, dict) or not isinstance(snippet, dict):
+            continue
+        video_id = item_id.get("videoId", "")
+        if not isinstance(video_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+            continue
+        thumbnails = snippet.get("thumbnails", {})
+        thumbnail = ""
+        if isinstance(thumbnails, dict):
+            for name in ("medium", "default", "high"):
+                image = thumbnails.get(name)
+                image_url = image.get("url") if isinstance(image, dict) else ""
+                if isinstance(image_url, str) and image_url.startswith("https://i.ytimg.com/"):
+                    thumbnail = image_url
+                    break
+        results.append({
+            "video_id": video_id,
+            "title": str(snippet.get("title", "YouTube video"))[:200],
+            "channel": str(snippet.get("channelTitle", ""))[:100],
+            "thumbnail_url": thumbnail,
+        })
+    return results
+
+
+@app.get("/api/youtube/search")
+async def search_youtube_videos(
+    query: Annotated[str, Query(min_length=2, max_length=100)],
+    _: Annotated[str, Depends(get_current_username)],
+):
+    if not YOUTUBE_API_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail="Tìm kiếm YouTube chưa được bật. Hãy cấu hình YOUTUBE_API_KEY trên máy chủ.",
+        )
+    query = query.strip()
+    if len(query) < 2:
+        raise HTTPException(status_code=422, detail="Nhập ít nhất 2 ký tự để tìm kiếm.")
+    return {"items": await asyncio.to_thread(fetch_youtube_search_results, query)}
+
+
+@app.post("/api/register")
+async def register(data: RegisterSchema):
+    if ADMIN_USERNAME and hmac.compare_digest(data.username, ADMIN_USERNAME):
+        raise HTTPException(status_code=409, detail="Tài khoản quản trị được tạo từ cấu hình máy chủ.")
+    if hmac.compare_digest(data.username, GOLD_BOT_USERNAME):
+        raise HTTPException(status_code=409, detail="Tài khoản bot hệ thống không thể đăng ký.")
+    try:
+        if await user_collection.find_one({"phone": data.phone}, {"_id": 1}):
+            raise HTTPException(status_code=409, detail="Số điện thoại đã được đăng ký.")
+        await user_collection.insert_one({
+            "username": data.username,
+            "password": hash_password(data.password),
+            "phone": data.phone,
+            "created_at": datetime.datetime.now(datetime.timezone.utc),
+            "bio": "",
+            "avatar_url": "",
+        })
+    except DuplicateKeyError as exc:
+        raise HTTPException(status_code=409, detail="Tên tài khoản hoặc số điện thoại đã được đăng ký.") from exc
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể lưu tài khoản.") from exc
+    return {"status": "ok", "message": "Đăng ký thành công!"}
+
+
+@app.post("/api/login")
+async def login(data: AuthSchema):
+    if await login_is_rate_limited(data.username):
+        raise HTTPException(
+            status_code=429,
+            detail="Bạn đã đăng nhập sai quá nhiều lần. Vui lòng chờ 1 phút rồi thử lại.",
+        )
+    try:
+        user = await user_collection.find_one({"username": data.username})
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể kết nối cơ sở dữ liệu.") from exc
+    if not user or not verify_password(data.password, user.get("password", "")):
+        await record_login_failure(data.username)
+        raise HTTPException(status_code=401, detail="Sai tài khoản hoặc mật khẩu.")
+    await clear_login_failures(data.username)
+    return {
+        "status": "ok",
+        "username": data.username,
+        "is_admin": bool(ADMIN_USERNAME and hmac.compare_digest(data.username, ADMIN_USERNAME)),
+        "access_token": create_access_token(data.username),
+        "refresh_token": create_refresh_token(data.username),
+        "token_type": "bearer",
+    }
+
+
+@app.post("/api/auth/refresh")
+async def refresh_access_token(data: RefreshTokenSchema):
+    username = decode_refresh_token(data.refresh_token)
+    try:
+        if not await user_collection.find_one({"username": username}, {"_id": 1}):
+            raise HTTPException(status_code=401, detail="Tài khoản không còn tồn tại.")
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể kết nối cơ sở dữ liệu.") from exc
+    return {
+        "status": "ok",
+        "username": username,
+        "access_token": create_access_token(username),
+        "refresh_token": create_refresh_token(username),
+        "token_type": "bearer",
+    }
+
+
+@app.get("/api/me")
+async def get_me(username: Annotated[str, Depends(get_current_username)]):
+    return {
+        "username": username,
+        "is_admin": bool(ADMIN_USERNAME and hmac.compare_digest(username, ADMIN_USERNAME)),
+    }
+
+
+@app.get("/api/users")
+async def get_all_users(_: Annotated[str, Depends(get_current_username)]):
+    try:
+        # Ẩn tài khoản bot hệ thống khỏi danh sách người dùng có thể trò chuyện.
+        cursor = user_collection.find(
+            {"username": {"$ne": GOLD_BOT_USERNAME}}, {"username": 1, "_id": 0}
+        ).sort("username", 1)
+        users = await cursor.to_list(length=5000)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải danh sách tài khoản.") from exc
+    return [user["username"] for user in users]
+
+
+def fetch_gold_ticker() -> dict:
+    """Lấy giá vàng GC=F mới nhất từ Yahoo Chart API (đồng bộ, chạy trong threadpool).
+
+    Trả payload thành công; lỗi mạng/parse thì ném ngoại lệ để endpoint
+    chuyển thành {"available": False} — không bao giờ bịa số.
+    Tách riêng hàm này để test mock được.
+    """
+    params = urllib.parse.urlencode({"range": "1d", "interval": "1m"})
+    request = urllib.request.Request(
+        f"https://query1.finance.yahoo.com/v8/finance/chart/GC=F?{params}",
+        headers={
+            "Accept": "application/json",
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/126.0.0.0 Safari/537.36"
+            ),
+        },
+    )
+    with urllib.request.urlopen(request, timeout=5) as response:
+        payload = json.load(response)
+
+    try:
+        meta = payload["chart"]["result"][0]["meta"]
+        price = meta["regularMarketPrice"]
+        previous_close = meta["chartPreviousClose"]
+        quote_epoch = meta["regularMarketTime"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise ValueError("Yahoo Chart API trả về dữ liệu giá vàng không hợp lệ.") from exc
+
+    numbers = (price, previous_close, quote_epoch)
+    if any(isinstance(value, bool) or not isinstance(value, (int, float)) for value in numbers):
+        raise ValueError("Yahoo Chart API trả về dữ liệu giá vàng không hợp lệ.")
+    if not all(math.isfinite(value) for value in numbers) or price <= 0 or previous_close <= 0:
+        raise ValueError("Yahoo Chart API trả về dữ liệu giá vàng không hợp lệ.")
+
+    change = price - previous_close
+    quote_time = DateTime.fromtimestamp(quote_epoch, tz=timezone.utc).astimezone(VN_TIMEZONE)
+    return {
+        "available": True,
+        "price": round(float(price), 2),
+        "change": round(float(change), 2),
+        "change_pct": round(float(change) / float(previous_close) * 100, 4),
+        "quote_time": quote_time.isoformat(),
+        "source": GOLD_TICKER_SOURCE,
+    }
+
+
+@app.get("/api/gold/ticker")
+async def get_gold_ticker(_: Annotated[str, Depends(get_current_username)]):
+    """Giá vàng cho thanh ticker của Chat; lỗi nguồn giá vẫn trả HTTP 200 êm."""
+    now = time.monotonic()
+    cached = _gold_ticker_cache.get("payload")
+    if cached is not None and now - _gold_ticker_cache.get("fetched_at", 0.0) < GOLD_TICKER_CACHE_SECONDS:
+        return dict(cached)
+    try:
+        payload = await asyncio.to_thread(fetch_gold_ticker)
+    except Exception as exc:  # lỗi mạng/parse: hiện "chưa có dữ liệu", không sập API
+        logger.warning("Không lấy được giá vàng cho ticker (%s).", type(exc).__name__)
+        payload = {"available": False, "source": GOLD_TICKER_SOURCE}
+    _gold_ticker_cache["fetched_at"] = time.monotonic()
+    _gold_ticker_cache["payload"] = payload
+    return dict(payload)
+
+
+async def ensure_gold_bot_account() -> None:
+    """Tạo tài khoản bot hệ thống + phòng tín hiệu mặc định nếu chưa có.
+
+    Bot không đăng nhập bằng mật khẩu (mật khẩu ngẫu nhiên, không lưu ở đâu);
+    nó chỉ đăng tin qua POST /api/bot/gold-signal với BOT_SECRET. Phòng
+    "gold-signals" là phòng công khai theo mã phòng (xem is_room_member),
+    document trong collection groups chỉ giữ metadata hiển thị của phòng.
+    """
+    try:
+        bot = await user_collection.find_one({"username": GOLD_BOT_USERNAME}, {"_id": 1})
+        if not bot:
+            try:
+                await user_collection.insert_one({
+                    "username": GOLD_BOT_USERNAME,
+                    "password": hash_password(secrets.token_urlsafe(32)),
+                    "created_at": datetime.datetime.now(datetime.timezone.utc),
+                    "bio": "Bot tự động đăng giá, dự báo và cảnh báo từ ứng dụng Phân tích giá vàng.",
+                    "avatar_url": "",
+                    "is_bot": True,
+                    "display_name": GOLD_BOT_DISPLAY_NAME,
+                })
+            except DuplicateKeyError:
+                pass
+        await database["groups"].update_one(
+            {"_id": GOLD_SIGNALS_ROOM},
+            {
+                "$setOnInsert": {
+                    "name": "Tín hiệu giá vàng",
+                    "created_by": GOLD_BOT_USERNAME,
+                    "members": [],
+                    "public": True,
+                    "created_at": datetime.datetime.now(datetime.timezone.utc),
+                }
+            },
+            upsert=True,
+        )
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể khởi tạo bot giá vàng.") from exc
+
+
+@app.post("/api/bot/gold-signal")
+async def receive_gold_signal(data: GoldSignalSchema, request: Request):
+    """Nhận tín hiệu từ ứng dụng giá vàng và đăng vào phòng gold-signals.
+
+    Xác thực bằng header X-Bot-Secret khớp BOT_SECRET của backend chat
+    (không dùng tài khoản người dùng). BOT_SECRET chưa cấu hình → 503,
+    secret sai/thiếu → 401, cả hai đều không tạo tin. Tin hợp lệ được lưu
+    như tin chat thường (sender=goldbot) và broadcast realtime qua
+    WebSocket tới mọi người đang mở phòng.
+    """
+    if not BOT_SECRET:
+        raise HTTPException(
+            status_code=503,
+            detail="BOT_SECRET chưa được cấu hình trên máy chủ chat.",
+        )
+    provided_secret = request.headers.get("x-bot-secret", "")
+    if not provided_secret or not hmac.compare_digest(provided_secret, BOT_SECRET):
+        raise HTTPException(status_code=401, detail="Bot secret không hợp lệ.")
+    if data.room != GOLD_SIGNALS_ROOM:
+        raise HTTPException(status_code=400, detail="Bot chỉ được đăng vào phòng gold-signals.")
+    await ensure_gold_bot_account()
+    now = datetime.datetime.now(datetime.timezone.utc)
+    message = {
+        "type": "chat",
+        "room": GOLD_SIGNALS_ROOM,
+        "sender": GOLD_BOT_USERNAME,
+        "content": data.body,
+        "title": data.title,
+        "signal_type": data.type,
+        "source": data.source,
+        "is_bot": True,
+        "timestamp": now.strftime("%H:%M"),
+        "created_at": now,
+        "is_edited": False,
+        "is_deleted": False,
+        "is_pinned": False,
+        "delivered_to": [],
+        "read_by": {},
+    }
+    try:
+        result = await message_collection.insert_one(message)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể lưu tín hiệu giá vàng.") from exc
+    message["_id"] = str(result.inserted_id)
+    message["created_at"] = now.isoformat()
+    message["reactions"] = []
+    await manager.broadcast_to_room(GOLD_SIGNALS_ROOM, message)
+    return {"ok": True, "message_id": message["_id"]}
+
+
+@app.get("/api/messages/{room}")
+async def get_messages(
+    room: str,
+    username: Annotated[str, Depends(get_current_username)],
+    limit: int = Query(default=50, ge=1, le=100),
+    before: str | None = Query(default=None),
+):
+    """Lịch sử tin nhắn có phân trang con trỏ: truyền `before` = _id của tin
+    cũ nhất đang hiển thị để tải thêm tin cũ hơn; `limit` tối đa 100."""
+    if not await is_room_member(room, username):
+        raise HTTPException(status_code=403, detail="Bạn không thuộc cuộc trò chuyện này.")
+    query: dict = {"room": room}
+    if before is not None:
+        if not ObjectId.is_valid(before):
+            raise HTTPException(status_code=400, detail="Mã tin nhắn phân trang không hợp lệ.")
+        query["_id"] = {"$lt": ObjectId(before)}
+    try:
+        cursor = message_collection.find(query).sort("_id", -1).limit(limit)
+        messages = await cursor.to_list(length=limit)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải tin nhắn.") from exc
+    for message in messages:
+        present_message(message)
+    messages.reverse()
+    return messages
+
+
+@app.get("/api/messages/{room}/pinned")
+async def get_pinned_messages(room: str, username: Annotated[str, Depends(get_current_username)]):
+    if not await is_room_member(room, username):
+        raise HTTPException(status_code=403, detail="Bạn không thuộc cuộc trò chuyện này.")
+    try:
+        cursor = (
+            message_collection.find({"room": room, "is_pinned": True, "is_deleted": {"$ne": True}})
+            .sort("_id", -1)
+            .limit(50)
+        )
+        messages = await cursor.to_list(length=50)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải tin nhắn đã ghim.") from exc
+    for message in messages:
+        message["_id"] = str(message["_id"])
+        message["reactions"] = build_message_reaction_summary(message.get("reactions", {}))
+        message["is_pinned"] = True
+    messages.reverse()
+    return messages
+
+
+def build_shared_content(messages: list[dict]) -> dict[str, list[dict[str, str]]]:
+    images: list[dict[str, str]] = []
+    links: list[dict[str, str]] = []
+    image_extensions = (".jpg", ".jpeg", ".png", ".gif", ".webp")
+    link_pattern = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+
+    for message in messages:
+        content = message.get("content")
+        if not isinstance(content, str) or message.get("is_deleted"):
+            continue
+        item = {
+            "id": str(message.get("_id", "")),
+            "sender": str(message.get("sender", "")),
+            "timestamp": str(message.get("timestamp", "")),
+        }
+        if content.startswith("/uploads/") and content.lower().endswith(image_extensions):
+            images.append({**item, "url": content})
+        for match in link_pattern.finditer(content):
+            url = match.group(0).rstrip(".,;:!?)]}")
+            if url:
+                links.append({**item, "url": url})
+
+    return {"images": images, "links": links}
+
+
+@app.get("/api/messages/{room}/shared")
+async def get_shared_room_content(
+    room: str,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    if not await is_room_member(room, username):
+        raise HTTPException(status_code=403, detail="Bạn không thuộc cuộc trò chuyện này.")
+    query = {
+        "$and": [
+            {"$or": [{"room": room}, {"room_id": room}]},
+            {"is_deleted": {"$ne": True}},
+            {"content": {"$regex": r"^/uploads/|https?://", "$options": "i"}},
+        ]
+    }
+    try:
+        cursor = message_collection.find(query).sort("_id", -1).limit(1000)
+        messages = await cursor.to_list(length=1000)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải ảnh và liên kết đã chia sẻ.") from exc
+    return build_shared_content(messages)
+
+
+@app.get("/api/messages/{room}/search")
+async def search_room_messages(
+    room: str,
+    username: Annotated[str, Depends(get_current_username)],
+    q: str = Query(min_length=2, max_length=100),
+    sender: str | None = Query(default=None, min_length=3, max_length=30),
+    date_from: date | None = None,
+    date_to: date | None = None,
+):
+    if not await is_room_member(room, username):
+        raise HTTPException(status_code=403, detail="Bạn không thuộc cuộc trò chuyện này.")
+    if date_from and date_to and date_from > date_to:
+        raise HTTPException(status_code=400, detail="Ngày bắt đầu phải trước hoặc bằng ngày kết thúc.")
+    if len(q.strip()) < 2:
+        raise HTTPException(status_code=400, detail="Từ khóa cần có ít nhất 2 ký tự.")
+    if date_to == date.max:
+        raise HTTPException(status_code=400, detail="Ngày kết thúc không hợp lệ.")
+    query: dict = {
+        "room": room,
+        "content": {"$regex": re.escape(q.strip()), "$options": "i"},
+        "is_deleted": {"$ne": True},
+    }
+    if sender:
+        query["sender"] = sender
+    object_id_range: dict = {}
+    if date_from:
+        start = DateTime.combine(date_from, datetime_time.min, tzinfo=timezone.utc)
+        object_id_range["$gte"] = ObjectId.from_datetime(start)
+    if date_to:
+        end = DateTime.combine(date_to + timedelta(days=1), datetime_time.min, tzinfo=timezone.utc)
+        object_id_range["$lt"] = ObjectId.from_datetime(end)
+    if object_id_range:
+        query["_id"] = object_id_range
+    try:
+        messages = await (
+            message_collection.find(query)
+            .sort("_id", -1)
+            .limit(50)
+            .to_list(length=50)
+        )
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tìm tin nhắn.") from exc
+    for message in messages:
+        message["_id"] = str(message["_id"])
+        message["reactions"] = build_message_reaction_summary(message.get("reactions", {}))
+        message["is_pinned"] = bool(message.get("is_pinned"))
+    return messages
+
+
+@app.get("/api/messages/{room}/by-id/{message_id}")
+async def get_room_message(
+    room: str,
+    message_id: str,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    if not await is_room_member(room, username):
+        raise HTTPException(status_code=403, detail="Bạn không thuộc cuộc trò chuyện này.")
+    if not ObjectId.is_valid(message_id):
+        raise HTTPException(status_code=400, detail="Mã tin nhắn không hợp lệ.")
+    try:
+        message = await message_collection.find_one({
+            "_id": ObjectId(message_id),
+            "room": room,
+        })
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải tin nhắn.") from exc
+    if not message:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tin nhắn trong cuộc trò chuyện.")
+    return present_message(message)
+
+
+@app.post("/api/messages/{room}/polls", status_code=201)
+async def create_poll(
+    room: str,
+    data: PollCreateSchema,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    """Tạo bình chọn trong phòng chat và phát realtime cho mọi người đang mở phòng."""
+    if not await is_room_member(room, username):
+        raise HTTPException(status_code=403, detail="Bạn không thuộc cuộc trò chuyện này.")
+    if not await allow_chat_message(room, username):
+        raise HTTPException(status_code=429, detail="Bạn gửi quá nhanh. Vui lòng chờ vài giây.")
+    now = datetime.datetime.now(datetime.timezone.utc)
+    message = {
+        "type": "chat",
+        "room": room,
+        "sender": username,
+        "content": f"📊 Bình chọn: {data.question}",
+        "timestamp": now.strftime("%H:%M"),
+        "created_at": now,
+        "is_edited": False,
+        "is_deleted": False,
+        "is_pinned": False,
+        "delivered_to": [],
+        "read_by": {},
+        "mentions": extract_mentions(data.question),
+        "poll": {
+            "question": data.question,
+            "options": [
+                {"id": f"opt{index + 1}", "text": text}
+                for index, text in enumerate(data.options)
+            ],
+            "votes": {},
+            "closed": False,
+            "created_by": username,
+        },
+    }
+    try:
+        result = await message_collection.insert_one(message)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tạo bình chọn.") from exc
+    message["_id"] = result.inserted_id
+    present_message(message)
+    await manager.broadcast_to_room(room, message)
+    return message
+
+
+@app.post("/api/messages/{room}/polls/{message_id}/vote")
+async def vote_poll(
+    room: str,
+    message_id: str,
+    data: PollVoteSchema,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    """Bỏ phiếu (bấm lại lựa chọn khác để đổi phiếu) và phát kết quả realtime."""
+    if not await is_room_member(room, username):
+        raise HTTPException(status_code=403, detail="Bạn không thuộc cuộc trò chuyện này.")
+    if not ObjectId.is_valid(message_id):
+        raise HTTPException(status_code=400, detail="Mã bình chọn không hợp lệ.")
+    query = {"_id": ObjectId(message_id), "room": room, "is_deleted": {"$ne": True}}
+    try:
+        message = await message_collection.find_one(query)
+        if not message or not isinstance(message.get("poll"), dict):
+            raise HTTPException(status_code=404, detail="Không tìm thấy bình chọn trong cuộc trò chuyện.")
+        poll = message["poll"]
+        if poll.get("closed"):
+            raise HTTPException(status_code=409, detail="Bình chọn này đã đóng.")
+        option_ids = {option.get("id") for option in poll.get("options", []) if isinstance(option, dict)}
+        if data.option_id not in option_ids:
+            raise HTTPException(status_code=400, detail="Lựa chọn bình chọn không hợp lệ.")
+        vote_key = hashlib.sha256(username.encode("utf-8")).hexdigest()
+        result = await message_collection.update_one(
+            query,
+            {"$set": {f"poll.votes.{vote_key}": {
+                "username": username, "option_id": data.option_id,
+            }}},
+        )
+        if not result.matched_count:
+            raise HTTPException(status_code=404, detail="Không tìm thấy bình chọn trong cuộc trò chuyện.")
+        updated = await message_collection.find_one(query)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể ghi phiếu bầu.") from exc
+    presented = present_poll(updated.get("poll") if updated else poll)
+    await manager.broadcast_to_room(room, {
+        "type": "poll_update", "_id": message_id, "poll": presented,
+    })
+    return {"ok": True, "poll": presented}
+
+
+@app.post("/api/messages/{room}/polls/{message_id}/close")
+async def close_poll(
+    room: str,
+    message_id: str,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    """Đóng bình chọn — chỉ người tạo mới được đóng."""
+    if not await is_room_member(room, username):
+        raise HTTPException(status_code=403, detail="Bạn không thuộc cuộc trò chuyện này.")
+    if not ObjectId.is_valid(message_id):
+        raise HTTPException(status_code=400, detail="Mã bình chọn không hợp lệ.")
+    query = {"_id": ObjectId(message_id), "room": room, "is_deleted": {"$ne": True}}
+    try:
+        message = await message_collection.find_one(query)
+        if not message or not isinstance(message.get("poll"), dict):
+            raise HTTPException(status_code=404, detail="Không tìm thấy bình chọn trong cuộc trò chuyện.")
+        if message["poll"].get("created_by") != username:
+            raise HTTPException(status_code=403, detail="Chỉ người tạo mới đóng được bình chọn.")
+        await message_collection.update_one(query, {"$set": {"poll.closed": True}})
+        updated = await message_collection.find_one(query)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể đóng bình chọn.") from exc
+    presented = present_poll(updated.get("poll") if updated else message["poll"])
+    await manager.broadcast_to_room(room, {
+        "type": "poll_update", "_id": message_id, "poll": presented,
+    })
+    return {"ok": True, "poll": presented}
+
+
+@app.post("/api/messages/{room}/forward", status_code=201)
+async def forward_message(
+    room: str,
+    data: ForwardMessageSchema,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    """Chuyển tiếp một tin nhắn sang phòng khác mà người dùng thuộc về."""
+    if data.target_room == room:
+        raise HTTPException(status_code=400, detail="Hãy chọn cuộc trò chuyện đích khác phòng hiện tại.")
+    if not await is_room_member(room, username):
+        raise HTTPException(status_code=403, detail="Bạn không thuộc cuộc trò chuyện nguồn.")
+    if not await is_room_member(data.target_room, username):
+        raise HTTPException(status_code=403, detail="Bạn không thuộc cuộc trò chuyện đích.")
+    if not ObjectId.is_valid(data.message_id):
+        raise HTTPException(status_code=400, detail="Mã tin nhắn không hợp lệ.")
+    if not await allow_chat_message(data.target_room, username):
+        raise HTTPException(status_code=429, detail="Bạn gửi quá nhanh. Vui lòng chờ vài giây.")
+    try:
+        source = await message_collection.find_one({
+            "_id": ObjectId(data.message_id),
+            "room": room,
+            "is_deleted": {"$ne": True},
+        })
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải tin nhắn gốc.") from exc
+    if not source:
+        raise HTTPException(status_code=404, detail="Tin nhắn gốc không còn khả dụng.")
+    if source.get("poll"):
+        raise HTTPException(status_code=400, detail="Bình chọn không chuyển tiếp được; hãy tạo bình chọn mới ở phòng đích.")
+    now = datetime.datetime.now(datetime.timezone.utc)
+    message = {
+        "type": "chat",
+        "room": data.target_room,
+        "sender": username,
+        "content": source.get("content", ""),
+        "timestamp": now.strftime("%H:%M"),
+        "created_at": now,
+        "is_edited": False,
+        "is_deleted": False,
+        "is_pinned": False,
+        "delivered_to": [],
+        "read_by": {},
+        "mentions": extract_mentions(source.get("content", "")),
+        "forwarded_from": {
+            "sender": source.get("sender", ""),
+            "room": room,
+            "message_id": str(source["_id"]),
+        },
+    }
+    if source.get("title"):
+        message["title"] = source["title"]
+    try:
+        result = await message_collection.insert_one(message)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể chuyển tiếp tin nhắn.") from exc
+    message["_id"] = result.inserted_id
+    present_message(message)
+    await manager.broadcast_to_room(data.target_room, message)
+    return message
+
+
+@app.get("/api/chat-state")
+async def get_chat_state(username: Annotated[str, Depends(get_current_username)]):
+    try:
+        preferences = await chat_state_collection.find_one({"_id": username}) or {}
+        requested_pinned_rooms = preferences.get("pinned_rooms", [])
+        rooms = await available_chat_rooms(username, requested_pinned_rooms)
+        pinned_rooms = [
+            room for room in requested_pinned_rooms
+            if room in rooms
+        ]
+        unread_counts: dict[str, int] = {}
+        for room in rooms:
+            cursor_id = chat_room_state_id(username, room)
+            cursor_state = await chat_state_collection.find_one({"_id": cursor_id})
+            unread_query = {
+                "room": room,
+                "sender": {"$ne": username},
+                "is_deleted": {"$ne": True},
+            }
+            read_cursor = cursor_state.get("read_cursor", "") if cursor_state else ""
+            if ObjectId.is_valid(read_cursor):
+                unread_query["_id"] = {"$gt": ObjectId(read_cursor)}
+            unread_count = await message_collection.count_documents(unread_query)
+            if unread_count:
+                unread_counts[room] = unread_count
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải trạng thái cuộc trò chuyện.") from exc
+    return {
+        "pinned_rooms": pinned_rooms,
+        "unread_counts": unread_counts,
+        "total_unread": sum(unread_counts.values()),
+    }
+
+
+@app.put("/api/chat-state/pinned")
+async def set_pinned_room(
+    data: PinnedRoomSchema,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    if not await is_room_member(data.room, username):
+        raise HTTPException(status_code=403, detail="Bạn không thuộc cuộc trò chuyện này.")
+    operation = "$addToSet" if data.pinned else "$pull"
+    try:
+        await chat_state_collection.update_one(
+            {"_id": username},
+            {operation: {"pinned_rooms": data.room}},
+            upsert=True,
+        )
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể cập nhật cuộc trò chuyện đã ghim.") from exc
+    return {"room": data.room, "pinned": data.pinned}
+
+
+@app.post("/api/chat-state/read/{room}")
+async def mark_chat_read(
+    room: str,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    if not await is_room_member(room, username):
+        raise HTTPException(status_code=403, detail="Bạn không thuộc cuộc trò chuyện này.")
+    try:
+        latest = await message_collection.find_one(
+            {"room": room}, {"_id": 1}, sort=[("_id", -1)]
+        )
+        if not latest:
+            latest_id = ObjectId.from_datetime(
+                datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+            )
+        else:
+            latest_id = latest["_id"]
+        read_cursor = str(latest_id)
+        await chat_state_collection.update_one(
+            {"_id": chat_room_state_id(username, room)},
+            {
+                "$set": {
+                    "username": username,
+                    "room": room,
+                    "read_cursor": read_cursor,
+                }
+            },
+            upsert=True,
+        )
+        reader_key = hashlib.sha256(username.encode("utf-8")).hexdigest()
+        await message_collection.update_many(
+            {
+                "room": room,
+                "_id": {"$lte": latest_id},
+                "sender": {"$ne": username},
+                "is_deleted": {"$ne": True},
+            },
+            {"$set": {f"read_by.{reader_key}": username}},
+        )
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể cập nhật trạng thái đã đọc.") from exc
+    await manager.broadcast_to_room(room, {"type": "read_receipt", "reader": username})
+    return {"status": "ok", "read_cursor": read_cursor}
+
+
+async def require_world_room(other_username: str, username: str) -> str:
+    if other_username == username:
+        raise HTTPException(status_code=400, detail="Thế giới chung cần có hai tài khoản khác nhau.")
+    room = private_room_id(username, other_username)
+    if not await is_room_member(room, username):
+        raise HTTPException(status_code=404, detail="Không tìm thấy cuộc trò chuyện này.")
+    return room
+
+
+@app.get("/api/world/{other_username}")
+async def get_private_world(
+    other_username: str,
+    username: Annotated[str, Depends(get_current_username)],
+    timezone_offset_minutes: int = Query(default=0, ge=-840, le=840),
+):
+    room = await require_world_room(other_username, username)
+    try:
+        message_count = await message_collection.count_documents({"room": room})
+        memory_count = await world_memory_collection.count_documents({"room": room})
+        game_count = await world_game_collection.count_documents({"room": room})
+        pet = await world_pet_collection.find_one({"room": room})
+        cursor = (
+            world_memory_collection.find({"room": room})
+            .sort("created_at", -1)
+            .limit(50)
+        )
+        memories = await cursor.to_list(length=50)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải thế giới chung.") from exc
+
+    for memory in memories:
+        memory["id"] = str(memory.pop("_id"))
+        if isinstance(memory.get("created_at"), datetime.datetime):
+            memory["created_at"] = memory["created_at"].isoformat()
+    return {
+        "world": build_world_progress(message_count, memory_count, game_count),
+        "stats": {
+            "messages": message_count,
+            "memories": memory_count,
+            "games": game_count,
+        },
+        "memories": memories,
+        "memories_truncated": memory_count > len(memories),
+        "pet": present_shared_pet(pet, timezone_offset_minutes=timezone_offset_minutes),
+    }
+
+
+@app.post("/api/world/{other_username}/pet", status_code=201)
+async def create_shared_pet(
+    other_username: str,
+    data: SharedPetCreateSchema,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    room = await require_world_room(other_username, username)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    pet = {
+        "room": room,
+        "name": data.name,
+        "species": data.species,
+        "created_by": username,
+        "created_at": now,
+        "experience": 0,
+        "affection": 0,
+        "interactions": 0,
+        "last_action": "",
+        "timezone_offset_minutes": data.timezone_offset_minutes,
+        **PET_NEED_DEFAULTS,
+        "last_updated": now,
+        "last_actions": {},
+    }
+    try:
+        await world_pet_collection.update_one(
+            {"room": room},
+            {"$setOnInsert": pet},
+            upsert=True,
+        )
+        pet = await world_pet_collection.find_one({"room": room})
+    except DuplicateKeyError:
+        try:
+            pet = await world_pet_collection.find_one({"room": room})
+        except PyMongoError as exc:
+            raise HTTPException(status_code=503, detail="Không thể tạo thú cưng chung.") from exc
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tạo thú cưng chung.") from exc
+    presented_pet = present_shared_pet(pet)
+    await manager.broadcast_to_room(room, {
+        "type": "shared_pet_update",
+        "room": room,
+        "pet": presented_pet,
+        "message": f"{pet['name']} vừa được nhận nuôi!",
+    })
+    return {"pet": presented_pet}
+
+
+@app.get("/api/world/{other_username}/pet")
+async def get_shared_pet(
+    other_username: str,
+    username: Annotated[str, Depends(get_current_username)],
+    timezone_offset_minutes: int = Query(default=0, ge=-840, le=840),
+):
+    room = await require_world_room(other_username, username)
+    try:
+        pet = await world_pet_collection.find_one({"room": room})
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải thú cưng chung.") from exc
+    return {
+        "pet": present_shared_pet(
+            pet,
+            timezone_offset_minutes=timezone_offset_minutes,
+        )
+    }
+
+
+@app.post("/api/world/{other_username}/pet/actions")
+async def interact_with_shared_pet(
+    other_username: str,
+    data: SharedPetActionSchema,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    room = await require_world_room(other_username, username)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    account_key = hashlib.sha256(username.encode("utf-8")).hexdigest()
+    cooldown_path = f"last_actions.{account_key}"
+    action = PET_ACTIONS[data.action]
+    try:
+        pet = None
+        for _ in range(5):
+            current_pet = await world_pet_collection.find_one({"room": room})
+            if not current_pet:
+                raise HTTPException(status_code=404, detail="Cuộc trò chuyện này chưa có thú cưng.")
+            timezone_offset_minutes = current_pet.get(
+                "timezone_offset_minutes",
+                data.timezone_offset_minutes,
+            )
+            evolved_pet = apply_shared_pet_action(
+                current_pet,
+                data.action,
+                now,
+                timezone_offset_minutes,
+            )
+            if evolved_pet["sleeping"] and data.action != "pet":
+                raise HTTPException(
+                    status_code=409,
+                    detail="Bé đang ngủ ngon; hãy để bé nghỉ rồi quay lại sau nhé.",
+                )
+            last_updated_filter = (
+                {"last_updated": current_pet["last_updated"]}
+                if current_pet.get("last_updated") is not None
+                else {"last_updated": {"$exists": False}}
+            )
+            cooldown_before = now - datetime.timedelta(seconds=PET_ACTION_COOLDOWN_SECONDS)
+            pet = await world_pet_collection.find_one_and_update(
+                {
+                    "$and": [
+                        {"room": room, **last_updated_filter},
+                        {
+                            "$or": [
+                                {cooldown_path: {"$exists": False}},
+                                {cooldown_path: {"$lte": cooldown_before}},
+                            ]
+                        },
+                    ]
+                },
+                {
+                    "$set": {
+                        cooldown_path: now,
+                        "last_action": data.action,
+                        "last_action_at": now,
+                        "last_updated": now,
+                        "timezone_offset_minutes": timezone_offset_minutes,
+                        **{
+                            key: evolved_pet[key]
+                            for key in PET_NEED_DEFAULTS
+                        },
+                    },
+                    "$inc": {
+                        "experience": action["experience"],
+                        "affection": action["affection"],
+                        "interactions": 1,
+                    },
+                },
+                return_document=ReturnDocument.AFTER,
+            )
+            if pet:
+                break
+            latest_pet = await world_pet_collection.find_one(
+                {"room": room},
+                {"_id": 0, cooldown_path: 1},
+            )
+            last_action_at = latest_pet.get("last_actions", {}).get(account_key) if latest_pet else None
+            if last_action_at:
+                if last_action_at.tzinfo is None:
+                    last_action_at = last_action_at.replace(tzinfo=datetime.timezone.utc)
+                if last_action_at > cooldown_before:
+                    raise HTTPException(
+                        status_code=429,
+                        detail="Bé cần nghỉ một chút trước khi chơi tiếp nhé.",
+                    )
+        if not pet:
+            raise HTTPException(status_code=409, detail="Bé vừa được chăm; vui lòng thử lại.")
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tương tác với thú cưng.") from exc
+    presented_pet = present_shared_pet(pet)
+    message = f"{pet['name']} {action['message']}!"
+    await manager.broadcast_to_room(room, {
+        "type": "shared_pet_update",
+        "room": room,
+        "pet": presented_pet,
+        "message": message,
+    })
+    return {"pet": presented_pet, "message": message}
+
+
+@app.post("/api/world/{other_username}/memories", status_code=201)
+async def save_world_memory(
+    other_username: str,
+    data: WorldMemorySchema,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    room = await require_world_room(other_username, username)
+    source_excerpt = ""
+    if data.message_id is not None:
+        if not ObjectId.is_valid(data.message_id):
+            raise HTTPException(status_code=400, detail="Tin nhắn được chọn không hợp lệ.")
+        try:
+            source_message = await message_collection.find_one({
+                "_id": ObjectId(data.message_id),
+                "room": room,
+                "is_deleted": {"$ne": True},
+            })
+        except PyMongoError as exc:
+            raise HTTPException(status_code=503, detail="Không thể lưu kỷ niệm.") from exc
+        if not source_message:
+            raise HTTPException(status_code=404, detail="Tin nhắn không còn khả dụng để lưu.")
+        source_excerpt = source_message.get("content", "")[:240]
+
+    memory = {
+        "room": room,
+        "created_by": username,
+        "title": data.title,
+        "note": data.note,
+        "source_message_id": data.message_id,
+        "source_excerpt": source_excerpt,
+        "created_at": datetime.datetime.now(datetime.timezone.utc),
+    }
+    try:
+        result = await world_memory_collection.insert_one(memory)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể lưu kỷ niệm.") from exc
+    memory["id"] = str(result.inserted_id)
+    memory.pop("_id", None)
+    memory["created_at"] = memory["created_at"].isoformat()
+    return {"memory": memory}
+
+
+@app.delete("/api/world/{other_username}/memories/{memory_id}")
+async def delete_world_memory(
+    other_username: str,
+    memory_id: str,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    room = await require_world_room(other_username, username)
+    if not ObjectId.is_valid(memory_id):
+        raise HTTPException(status_code=400, detail="Mã kỷ niệm không hợp lệ.")
+    try:
+        result = await world_memory_collection.delete_one({
+            "_id": ObjectId(memory_id),
+            "room": room,
+            "created_by": username,
+        })
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể xóa kỷ niệm.") from exc
+    if not result.deleted_count:
+        raise HTTPException(status_code=404, detail="Không tìm thấy kỷ niệm của bạn.")
+    return {"status": "ok"}
+
+
+@app.get("/api/profile/{username}")
+async def get_profile(
+    username: str,
+    current_username: Annotated[str, Depends(get_current_username)],
+):
+    try:
+        user = await user_collection.find_one(
+            {"username": username}, {"password": 0}
+        )
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải hồ sơ.") from exc
+    if not user:
+        raise HTTPException(status_code=404, detail="Không tìm thấy người dùng.")
+    user.pop("password", None)
+    if username != current_username:
+        user.pop("phone", None)
+    user["_id"] = str(user["_id"])
+    if isinstance(user.get("created_at"), datetime.datetime):
+        user["created_at"] = user["created_at"].strftime("%Y-%m-%d %H:%M")
+    return user
+
+
+@app.put("/api/profile/{username}")
+async def update_profile(
+    username: str,
+    data: UpdateProfileSchema,
+    current_username: Annotated[str, Depends(get_current_username)],
+):
+    if username != current_username:
+        raise HTTPException(status_code=403, detail="Bạn chỉ có thể cập nhật hồ sơ của mình.")
+    try:
+        if data.phone and await user_collection.find_one(
+            {"phone": data.phone, "username": {"$ne": current_username}},
+            {"_id": 1},
+        ):
+            raise HTTPException(status_code=409, detail="Số điện thoại đã được tài khoản khác sử dụng.")
+        profile_updates = {"bio": data.bio.strip(), "avatar_url": data.avatar_url}
+        update_document = {"$set": profile_updates}
+        if data.phone:
+            profile_updates["phone"] = data.phone
+        else:
+            update_document["$unset"] = {"phone": ""}
+        await user_collection.update_one(
+            {"username": current_username},
+            update_document,
+        )
+    except DuplicateKeyError as exc:
+        raise HTTPException(status_code=409, detail="Số điện thoại đã được tài khoản khác sử dụng.") from exc
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể cập nhật hồ sơ.") from exc
+    return {"status": "ok", "message": "Cập nhật trang cá nhân thành công!"}
+
+
+@app.get("/api/friends/search")
+async def search_friend_by_phone(
+    phone: Annotated[str, Query(min_length=8, max_length=24)],
+    username: Annotated[str, Depends(get_current_username)],
+):
+    try:
+        normalized_phone = normalize_phone_number(phone)
+        user = await user_collection.find_one(
+            {"phone": normalized_phone},
+            {"username": 1, "avatar_url": 1, "bio": 1, "_id": 0},
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tìm tài khoản.") from exc
+    if not user or user["username"] == username:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tài khoản với số điện thoại này.")
+    try:
+        await chat_state_collection.update_one(
+            {"_id": username},
+            {"$addToSet": {"contacts": user["username"]}},
+            upsert=True,
+        )
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể lưu liên hệ.") from exc
+    user.pop("phone", None)
+    return user
+
+
+@app.get("/api/contacts")
+async def get_contacts(username: Annotated[str, Depends(get_current_username)]):
+    try:
+        preferences = await chat_state_collection.find_one({"_id": username}) or {}
+        contact_usernames = list(dict.fromkeys(preferences.get("contacts", [])))
+        if not contact_usernames:
+            return []
+        users = await user_collection.find(
+            {"username": {"$in": contact_usernames}},
+            {"username": 1, "avatar_url": 1, "bio": 1, "_id": 0},
+        ).to_list(length=5000)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải danh bạ.") from exc
+    users_by_name = {user["username"]: user for user in users}
+    return [users_by_name[name] for name in contact_usernames if name in users_by_name]
+
+
+@app.post("/api/friend-requests", status_code=201)
+async def send_friend_request(
+    data: FriendRequestSchema,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    try:
+        target = await user_collection.find_one(
+            {"phone": data.phone},
+            {"username": 1, "_id": 0},
+        )
+        if not target or target["username"] == username:
+            raise HTTPException(status_code=404, detail="Không tìm thấy tài khoản với số điện thoại này.")
+        existing = await friend_request_collection.find_one({
+            "$or": [
+                {"sender": username, "recipient": target["username"]},
+                {"sender": target["username"], "recipient": username},
+            ],
+        })
+        if existing:
+            status = existing.get("status", "pending")
+            if status == "accepted":
+                raise HTTPException(status_code=409, detail="Hai bạn đã là bạn bè.")
+            if existing.get("recipient") == username:
+                raise HTTPException(status_code=409, detail="Người này đã gửi lời mời kết bạn cho bạn.")
+            raise HTTPException(status_code=409, detail="Bạn đã gửi lời mời kết bạn trước đó.")
+        await friend_request_collection.insert_one({
+            "sender": username,
+            "recipient": target["username"],
+            "status": "pending",
+            "created_at": datetime.datetime.now(datetime.timezone.utc),
+        })
+    except HTTPException:
+        raise
+    except DuplicateKeyError as exc:
+        raise HTTPException(status_code=409, detail="Lời mời kết bạn đã được gửi trước đó.") from exc
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể gửi lời mời kết bạn.") from exc
+    return {"status": "ok", "username": target["username"]}
+
+
+@app.get("/api/friend-requests")
+async def get_friend_requests(
+    username: Annotated[str, Depends(get_current_username)],
+):
+    try:
+        requests = await friend_request_collection.find({
+            "recipient": username,
+            "status": "pending",
+        }).sort("created_at", -1).to_list(length=200)
+        results = []
+        for request in requests:
+            sender = await user_collection.find_one(
+                {"username": request["sender"]},
+                {"username": 1, "avatar_url": 1, "bio": 1, "_id": 0},
+            )
+            if sender:
+                results.append({
+                    "id": str(request["_id"]),
+                    **sender,
+                })
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải lời mời kết bạn.") from exc
+    return results
+
+
+@app.get("/api/friends")
+async def get_friends(username: Annotated[str, Depends(get_current_username)]):
+    try:
+        requests = await friend_request_collection.find({
+            "status": "accepted",
+            "$or": [{"sender": username}, {"recipient": username}],
+        }).to_list(length=5000)
+        friends = []
+        for request in requests:
+            friend_username = (
+                request["recipient"] if request["sender"] == username else request["sender"]
+            )
+            friend = await user_collection.find_one(
+                {"username": friend_username},
+                {"username": 1, "avatar_url": 1, "bio": 1, "_id": 0},
+            )
+            if friend:
+                friends.append(friend)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải danh sách bạn bè.") from exc
+    return friends
+
+
+@app.post("/api/friend-requests/{request_id}/accept")
+async def accept_friend_request(
+    request_id: str,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    if not ObjectId.is_valid(request_id):
+        raise HTTPException(status_code=400, detail="Mã lời mời không hợp lệ.")
+    try:
+        result = await friend_request_collection.update_one(
+            {
+                "_id": ObjectId(request_id),
+                "recipient": username,
+                "status": "pending",
+            },
+            {"$set": {"status": "accepted"}},
+        )
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể chấp nhận lời mời.") from exc
+    if not result.modified_count:
+        raise HTTPException(status_code=404, detail="Lời mời không còn tồn tại.")
+    return {"status": "ok"}
+
+
+@app.delete("/api/friend-requests/{request_id}")
+async def decline_friend_request(
+    request_id: str,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    if not ObjectId.is_valid(request_id):
+        raise HTTPException(status_code=400, detail="Mã lời mời không hợp lệ.")
+    try:
+        result = await friend_request_collection.delete_one({
+            "_id": ObjectId(request_id),
+            "recipient": username,
+            "status": "pending",
+        })
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể từ chối lời mời.") from exc
+    if not result.deleted_count:
+        raise HTTPException(status_code=404, detail="Lời mời không còn tồn tại.")
+    return {"status": "ok"}
+
+
+@app.get("/api/admin/users")
+async def get_all_users_admin(_: Annotated[str, Depends(require_admin)]):
+    try:
+        users = await user_collection.find({}, {"password": 0}).sort("created_at", -1).to_list(length=1000)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải danh sách tài khoản.") from exc
+    for user in users:
+        user["_id"] = str(user["_id"])
+        if isinstance(user.get("created_at"), datetime.datetime):
+            user["created_at"] = user["created_at"].strftime("%Y-%m-%d %H:%M")
+    return users
+
+
+@app.delete("/api/admin/users/{user_id}")
+async def delete_user(user_id: str, _: Annotated[str, Depends(require_admin)]):
+    if not ObjectId.is_valid(user_id):
+        raise HTTPException(status_code=400, detail="Mã tài khoản không hợp lệ.")
+    try:
+        result = await user_collection.delete_one({
+            "_id": ObjectId(user_id),
+            "username": {"$ne": ADMIN_USERNAME},
+        })
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể xóa tài khoản.") from exc
+    if not result.deleted_count:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tài khoản hoặc không thể xóa admin.")
+    return {"status": "ok", "message": "Đã xóa tài khoản thành công."}
+
+
+@app.put("/api/admin/users/{user_id}/reset-password")
+async def reset_user_password(
+    user_id: str,
+    data: ResetPasswordSchema,
+    _: Annotated[str, Depends(require_admin)],
+):
+    if not ObjectId.is_valid(user_id):
+        raise HTTPException(status_code=400, detail="Mã tài khoản không hợp lệ.")
+    try:
+        result = await user_collection.update_one(
+            {"_id": ObjectId(user_id)},
+            {"$set": {"password": hash_password(data.new_password)}},
+        )
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể đổi mật khẩu.") from exc
+    if not result.matched_count:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tài khoản.")
+    return {"status": "ok", "message": "Đã đổi mật khẩu thành công."}
+
+
+class ConnectionManager:
+    def __init__(self):
+        self.rooms: dict[str, dict[str, set[WebSocket]]] = {}
+        self._lock = asyncio.Lock()
+
+    async def connect(self, room: str, username: str, websocket: WebSocket):
+        await websocket.accept(subprotocol="chat")
+        async with self._lock:
+            self.rooms.setdefault(room, {}).setdefault(username, set()).add(websocket)
+
+    async def disconnect(self, room: str, username: str, websocket: WebSocket) -> bool:
+        async with self._lock:
+            room_users = self.rooms.get(room)
+            if not room_users:
+                return False
+            connections = room_users.get(username)
+            if not connections:
+                return False
+            connections.discard(websocket)
+            if connections:
+                return False
+            del room_users[username]
+            if not room_users:
+                del self.rooms[room]
+            return True
+
+    async def broadcast_to_room(self, room: str, message_data: dict):
+        async with self._lock:
+            connections = [
+                (username, connection)
+                for username, user_connections in self.rooms.get(room, {}).items()
+                for connection in user_connections
+            ]
+        for username, connection in connections:
+            try:
+                await connection.send_json(message_data)
+            except (WebSocketDisconnect, WebSocketDisconnected, RuntimeError):
+                await self.disconnect(room, username, connection)
+
+    async def online_users(self, room: str) -> list[str]:
+        async with self._lock:
+            return list(self.rooms.get(room, {}))
+
+    async def send_to_user_in_room(self, room: str, username: str, message_data: dict) -> bool:
+        async with self._lock:
+            connections = list(self.rooms.get(room, {}).get(username, set()))
+        if not connections:
+            return False
+        sent = False
+        for connection in connections:
+            try:
+                await connection.send_json(message_data)
+                sent = True
+            except (WebSocketDisconnect, WebSocketDisconnected, RuntimeError):
+                await self.disconnect(room, username, connection)
+        return sent
+
+
+manager = ConnectionManager()
+MAX_CALL_PARTICIPANTS = 4
+
+
+class WebRTCCallManager:
+    def __init__(self):
+        self.sessions: dict[tuple[str, str], dict] = {}
+        self._lock = asyncio.Lock()
+
+    async def start(self, room: str, call_id: str, initiator: str) -> bool:
+        async with self._lock:
+            key = (room, call_id)
+            if key in self.sessions:
+                return False
+            self.sessions[key] = {"initiator": initiator, "participants": {initiator}}
+            return True
+
+    async def exists(self, room: str, call_id: str) -> bool:
+        async with self._lock:
+            return (room, call_id) in self.sessions
+
+    async def join(self, room: str, call_id: str, username: str) -> tuple[bool, list[str]]:
+        async with self._lock:
+            session = self.sessions.get((room, call_id))
+            if not session:
+                return False, []
+            participants = session["participants"]
+            if username not in participants and len(participants) >= MAX_CALL_PARTICIPANTS:
+                return False, sorted(participants)
+            participants.add(username)
+            return True, sorted(participants)
+
+    async def can_signal(self, room: str, call_id: str, sender: str, target: str) -> bool:
+        async with self._lock:
+            session = self.sessions.get((room, call_id))
+            return bool(
+                session
+                and sender in session["participants"]
+                and target in session["participants"]
+                and sender != target
+            )
+
+    async def leave(self, room: str, call_id: str, username: str) -> tuple[bool, list[str]]:
+        async with self._lock:
+            key = (room, call_id)
+            session = self.sessions.get(key)
+            if not session or username not in session["participants"]:
+                return False, []
+            session["participants"].remove(username)
+            participants = sorted(session["participants"])
+            if not participants:
+                del self.sessions[key]
+            return True, participants
+
+    async def disconnect(self, room: str, username: str) -> list[tuple[str, list[str]]]:
+        updates = []
+        async with self._lock:
+            for key, session in list(self.sessions.items()):
+                if key[0] != room or username not in session["participants"]:
+                    continue
+                session["participants"].remove(username)
+                participants = sorted(session["participants"])
+                updates.append((key[1], participants))
+                if not participants:
+                    del self.sessions[key]
+        return updates
+
+
+call_manager = WebRTCCallManager()
+
+
+class TetrisMatchManager:
+    def __init__(self):
+        self.waiting: list[tuple[str, WebSocket]] = []
+        self.matches: dict[str, dict] = {}
+        self.player_matches: dict[str, str] = {}
+        self._lock = asyncio.Lock()
+
+    async def join(self, username: str, websocket: WebSocket):
+        async with self._lock:
+            if username in self.player_matches or any(name == username for name, _ in self.waiting):
+                duplicate = True
+                opponent = None
+                game_id = None
+                waiting_players = []
+            else:
+                duplicate = False
+                opponent_index = next(
+                    (index for index, (name, _) in enumerate(self.waiting) if name != username),
+                    None,
+                )
+                if opponent_index is None:
+                    self.waiting.append((username, websocket))
+                    waiting_players = list(self.waiting)
+                    opponent = None
+                    game_id = None
+                else:
+                    opponent, opponent_socket = self.waiting.pop(opponent_index)
+                    game_id = secrets.token_urlsafe(12)
+                    players = {opponent: opponent_socket, username: websocket}
+                    self.matches[game_id] = {"players": players, "scores": {opponent: 0, username: 0}}
+                    self.player_matches[opponent] = game_id
+                    self.player_matches[username] = game_id
+                    waiting_players = list(self.waiting)
+
+        if duplicate:
+            await websocket.send_json({"type": "error", "message": "Tài khoản này đã vào hàng chờ hoặc đang chơi."})
+            await websocket.close(code=4409, reason="Tài khoản đã tham gia trò chơi.")
+            return
+        if opponent is None:
+            await websocket.send_json({"type": "waiting", "players_waiting": len(waiting_players)})
+            await self._broadcast_waiting_count(waiting_players)
+            return
+
+        await asyncio.gather(
+            websocket.send_json({
+                "type": "matched",
+                "game_id": game_id,
+                "opponent": opponent,
+                "your_turn": False,
+            }),
+            next(
+                player_socket.send_json({
+                    "type": "matched",
+                    "game_id": game_id,
+                    "opponent": username,
+                    "your_turn": True,
+                })
+                for player_name, player_socket in self.matches[game_id]["players"].items()
+                if player_name == opponent
+            ),
+        )
+        await self._broadcast_waiting_count(waiting_players)
+
+    async def update_score(self, username: str, websocket: WebSocket, score: int):
+        if not isinstance(score, int) or isinstance(score, bool) or not 0 <= score <= 10_000_000:
+            return
+        async with self._lock:
+            game_id = self.player_matches.get(username)
+            match = self.matches.get(game_id)
+            if not match or match["players"].get(username) is not websocket:
+                return
+            match["scores"][username] = max(score, match["scores"][username])
+            opponent = next(name for name in match["players"] if name != username)
+            opponent_socket = match["players"][opponent]
+        await opponent_socket.send_json({"type": "opponent_score", "score": match["scores"][username]})
+
+    async def finish(self, username: str, websocket: WebSocket, score: int):
+        if not isinstance(score, int) or isinstance(score, bool) or not 0 <= score <= 10_000_000:
+            await websocket.send_json({"type": "error", "message": "Điểm trò chơi không hợp lệ."})
+            return
+        async with self._lock:
+            game_id = self.player_matches.get(username)
+            match = self.matches.get(game_id)
+            if not match or match["players"].get(username) is not websocket:
+                return
+            match["scores"][username] = max(score, match["scores"][username])
+            opponent = next(name for name in match["players"] if name != username)
+            opponent_socket = match["players"][opponent]
+            winner_score = match["scores"][opponent]
+            self.matches.pop(game_id)
+            for player in match["players"]:
+                self.player_matches.pop(player, None)
+            waiting_players = list(self.waiting)
+        await asyncio.gather(
+            websocket.send_json({"type": "result", "result": "lose", "opponent_score": winner_score}),
+            opponent_socket.send_json({"type": "result", "result": "win", "opponent_score": match["scores"][username]}),
+            return_exceptions=True,
+        )
+        for player_socket in match["players"].values():
+            try:
+                await player_socket.close(code=4000, reason="Ván đấu đã kết thúc.")
+            except (RuntimeError, WebSocketDisconnect, WebSocketDisconnected):
+                pass
+        await self._broadcast_waiting_count(waiting_players)
+
+    async def leave(self, username: str, websocket: WebSocket):
+        async with self._lock:
+            waiting_index = next(
+                (
+                    index for index, (name, waiting_socket) in enumerate(self.waiting)
+                    if name == username and waiting_socket is websocket
+                ),
+                None,
+            )
+            if waiting_index is not None:
+                self.waiting.pop(waiting_index)
+                waiting_players = list(self.waiting)
+                disconnected_match = None
+            else:
+                waiting_players = list(self.waiting)
+                game_id = self.player_matches.get(username)
+                match = self.matches.get(game_id)
+                if not match or match["players"].get(username) is not websocket:
+                    disconnected_match = None
+                else:
+                    opponent = next(name for name in match["players"] if name != username)
+                    disconnected_match = (match["players"][opponent], match["scores"][opponent])
+                    self.matches.pop(game_id)
+                    for player in match["players"]:
+                        self.player_matches.pop(player, None)
+
+        if disconnected_match:
+            opponent_socket, opponent_score = disconnected_match
+            try:
+                await opponent_socket.send_json({
+                    "type": "result",
+                    "result": "win",
+                    "reason": "opponent_disconnected",
+                    "opponent_score": opponent_score,
+                })
+                await opponent_socket.close(code=4001, reason="Đối thủ đã rời trận.")
+            except (RuntimeError, WebSocketDisconnect, WebSocketDisconnected):
+                pass
+        await self._broadcast_waiting_count(waiting_players)
+
+    async def _broadcast_waiting_count(self, players: list[tuple[str, WebSocket]]):
+        for _, waiting_socket in players:
+            try:
+                await waiting_socket.send_json({"type": "waiting", "players_waiting": len(players)})
+            except (RuntimeError, WebSocketDisconnect, WebSocketDisconnected):
+                logger.debug("Could not update the Tetris waiting queue.")
+
+
+class QuickGameMatchManager:
+    game_names = {"gomoku", "rps", "duel"}
+
+    def __init__(self):
+        self.waiting: dict[str, list[tuple[str, WebSocket]]] = {
+            name: [] for name in self.game_names
+        }
+        self.matches: dict[str, dict] = {}
+        self.player_matches: dict[tuple[str, str], str] = {}
+        self._lock = asyncio.Lock()
+
+    async def join(self, game: str, username: str, websocket: WebSocket):
+        async with self._lock:
+            queue = self.waiting[game]
+            if any(name == username for name, _ in queue) or (game, username) in self.player_matches:
+                opponent = None
+                game_id = None
+                waiting_players = []
+                duplicate = True
+            else:
+                duplicate = False
+                if not queue:
+                    queue.append((username, websocket))
+                    waiting_players = list(queue)
+                    opponent = None
+                    game_id = None
+                else:
+                    opponent, opponent_socket = queue.pop(0)
+                    game_id = secrets.token_urlsafe(12)
+                    players = [opponent, username]
+                    match = {
+                        "game": game,
+                        "players": {opponent: opponent_socket, username: websocket},
+                        "turn": opponent,
+                        "wins": {opponent: 0, username: 0},
+                        "round": 1,
+                    }
+                    if game == "gomoku":
+                        match["board"] = [[None] * 15 for _ in range(15)]
+                    elif game == "rps":
+                        match["choices"] = {}
+                    else:
+                        match["ready"] = set()
+                        match["signal"] = False
+                        match["duel_task"] = None
+                    self.matches[game_id] = match
+                    for player in players:
+                        self.player_matches[(game, player)] = game_id
+                    waiting_players = list(queue)
+
+        if duplicate:
+            await self._send(websocket, {"type": "error", "message": "Tài khoản này đã vào hàng chờ hoặc đang chơi trò này."})
+            await self._close(websocket, 4409, "Tài khoản đã tham gia trò chơi.")
+            return
+        if opponent is None:
+            await self._send(websocket, {"type": "waiting", "players_waiting": len(waiting_players)})
+            await self._broadcast_waiting(game, waiting_players)
+            return
+
+        for player, player_socket in self.matches[game_id]["players"].items():
+            event = {
+                "type": "matched",
+                "game_id": game_id,
+                "opponent": username if player == opponent else opponent,
+                "your_turn": player == opponent,
+            }
+            if game == "gomoku":
+                event["mark"] = "X" if player == opponent else "O"
+            await self._send(player_socket, event)
+        if game == "rps":
+            await self._broadcast_match(game_id, {"type": "round_started", "round": 1})
+        elif game == "duel":
+            await self._broadcast_match(game_id, {"type": "ready_required", "round": 1})
+        await self._broadcast_waiting(game, waiting_players)
+
+    async def handle(self, game: str, username: str, websocket: WebSocket, event: dict):
+        game_id = self.player_matches.get((game, username))
+        if game_id is None:
+            return
+        if game == "gomoku" and event.get("type") == "move":
+            await self._move_gomoku(game_id, username, websocket, event)
+        elif game == "rps" and event.get("type") == "choice":
+            await self._choose_rps(game_id, username, websocket, event.get("choice"))
+        elif game == "duel":
+            if event.get("type") == "ready":
+                await self._ready_duel(game_id, username, websocket)
+            elif event.get("type") == "react":
+                await self._react_duel(game_id, username, websocket)
+            else:
+                await self._send(websocket, {"type": "error", "message": "Sự kiện trò chơi không hợp lệ."})
+        else:
+            await self._send(websocket, {"type": "error", "message": "Sự kiện trò chơi không hợp lệ."})
+
+    async def _move_gomoku(self, game_id: str, username: str, websocket: WebSocket, event: dict):
+        row, column = event.get("row"), event.get("column")
+        async with self._lock:
+            match = self.matches.get(game_id)
+            if not match or match["players"].get(username) is not websocket:
+                return
+            if username != match["turn"]:
+                error = "Chưa đến lượt của bạn."
+                updates = []
+                ended = False
+            elif (
+                not isinstance(row, int) or isinstance(row, bool) or not 0 <= row < 15
+                or not isinstance(column, int) or isinstance(column, bool) or not 0 <= column < 15
+            ):
+                error = "Nước đi không hợp lệ."
+                updates = []
+                ended = False
+            elif match["board"][row][column] is not None:
+                error = "Ô này đã có quân."
+                updates = []
+                ended = False
+            else:
+                error = ""
+                mark = "X" if username == next(iter(match["players"])) else "O"
+                match["board"][row][column] = mark
+                winner = self._gomoku_winner(match["board"], row, column)
+                draw = not winner and all(cell is not None for board_row in match["board"] for cell in board_row)
+                move_event = {"type": "move", "row": row, "column": column, "mark": mark, "username": username}
+                if winner or draw:
+                    updates = [(player, move_event) for player in match["players"]]
+                    result = self._remove_match(game_id, match)
+                    updates.extend(
+                        (player, {
+                            "type": "result",
+                            "result": "draw" if draw else ("win" if player == username else "lose"),
+                            "reason": "draw" if draw else "five_in_a_row",
+                        })
+                        for player in match["players"]
+                    )
+                    ended = True
+                else:
+                    match["turn"] = next(player for player in match["players"] if player != username)
+                    updates = [(player, move_event) for player in match["players"]]
+                    updates.extend(
+                        (player, {"type": "turn", "your_turn": player == match["turn"]})
+                        for player in match["players"]
+                    )
+                    ended = False
+        if error:
+            await self._send(websocket, {"type": "error", "message": error})
+            return
+        for player, update in updates:
+            await self._send(result["players"][player] if ended else match["players"][player], update)
+        if ended:
+            await self._close_match(result, 4000, "Ván cờ đã kết thúc.")
+
+    @staticmethod
+    def _gomoku_winner(board: list[list[str | None]], row: int, column: int) -> bool:
+        mark = board[row][column]
+        for row_step, column_step in ((0, 1), (1, 0), (1, 1), (1, -1)):
+            count = 1
+            for direction in (-1, 1):
+                next_row, next_column = row + row_step * direction, column + column_step * direction
+                while (
+                    0 <= next_row < 15 and 0 <= next_column < 15
+                    and board[next_row][next_column] == mark
+                ):
+                    count += 1
+                    next_row += row_step * direction
+                    next_column += column_step * direction
+            if count >= 5:
+                return True
+        return False
+
+    async def _choose_rps(self, game_id: str, username: str, websocket: WebSocket, choice: str):
+        if choice not in {"rock", "paper", "scissors"}:
+            await self._send(websocket, {"type": "error", "message": "Nước đi không hợp lệ."})
+            return
+        async with self._lock:
+            match = self.matches.get(game_id)
+            if not match or match["players"].get(username) is not websocket:
+                return
+            if username in match["choices"]:
+                return
+            match["choices"][username] = choice
+            if len(match["choices"]) < 2:
+                updates = [(username, websocket, {"type": "waiting_choice"})]
+                result = None
+            else:
+                first, second = match["players"]
+                choices = dict(match["choices"])
+                if choices[first] == choices[second]:
+                    winner = None
+                elif (choices[first], choices[second]) in {
+                    ("rock", "scissors"), ("scissors", "paper"), ("paper", "rock"),
+                }:
+                    winner = first
+                else:
+                    winner = second
+                if winner:
+                    match["wins"][winner] += 1
+                updates = [
+                    (
+                        player,
+                        match["players"][player],
+                        {
+                            "type": "round_result",
+                            "round": match["round"],
+                            "your_choice": choices[player],
+                            "opponent_choice": choices[next(name for name in match["players"] if name != player)],
+                            "round_winner": winner,
+                            "your_round_wins": match["wins"][player],
+                            "opponent_round_wins": match["wins"][next(name for name in match["players"] if name != player)],
+                        },
+                    )
+                    for player in match["players"]
+                ]
+                if any(round_wins == 2 for round_wins in match["wins"].values()):
+                    finished = self._remove_match(game_id, match)
+                    updates.extend(
+                        (
+                            player,
+                            finished["players"][player],
+                            {
+                                "type": "result",
+                                "result": "win" if match["wins"][player] == 2 else "lose",
+                                "reason": "best_of_three",
+                            },
+                        )
+                        for player in match["players"]
+                    )
+                    result = finished
+                else:
+                    match["choices"] = {}
+                    match["round"] += 1
+                    updates.extend(
+                        (player, match["players"][player], {"type": "round_started", "round": match["round"]})
+                        for player in match["players"]
+                    )
+                    result = None
+        for _, target, update in updates:
+            await self._send(target, update)
+        if result:
+            await self._close_match(result, 4000, "Ván đấu đã kết thúc.")
+
+    async def _ready_duel(self, game_id: str, username: str, websocket: WebSocket):
+        async with self._lock:
+            match = self.matches.get(game_id)
+            if not match or match["players"].get(username) is not websocket:
+                return
+            match["ready"].add(username)
+            players = list(match["players"].items())
+            ready_count = len(match["ready"])
+            if ready_count == 2:
+                if match["duel_task"] is None or match["duel_task"].done():
+                    match["signal"] = False
+                    match["duel_task"] = asyncio.create_task(self._start_duel_round(game_id))
+                updates = [(player_socket, {"type": "countdown", "round": match["round"]}) for _, player_socket in players]
+            else:
+                updates = [(websocket, {"type": "waiting_ready"})]
+        for target, update in updates:
+            await self._send(target, update)
+
+    async def _start_duel_round(self, game_id: str):
+        await asyncio.sleep(secrets.randbelow(21) / 10 + 1.5)
+        async with self._lock:
+            match = self.matches.get(game_id)
+            if not match or len(match["ready"]) != 2:
+                return
+            match["signal"] = True
+            players = list(match["players"].values())
+            round_number = match["round"]
+        await asyncio.gather(*(
+            self._send(player_socket, {"type": "signal", "round": round_number})
+            for player_socket in players
+        ))
+
+    async def _react_duel(self, game_id: str, username: str, websocket: WebSocket):
+        async with self._lock:
+            match = self.matches.get(game_id)
+            if not match or match["players"].get(username) is not websocket:
+                return
+            if username not in match["ready"]:
+                update = {"type": "error", "message": "Nhấn Sẵn sàng trước khi phản xạ."}
+                updates = [(websocket, update)]
+                finished = None
+            elif not match["signal"]:
+                winner = next(player for player in match["players"] if player != username)
+                updates, finished = self._resolve_duel_round(game_id, match, winner, "false_start")
+            else:
+                updates, finished = self._resolve_duel_round(game_id, match, username, "reaction")
+        for target, update in updates:
+            await self._send(target, update)
+        if finished:
+            await self._close_match(finished, 4000, "Trận đấu đã kết thúc.")
+
+    def _resolve_duel_round(self, game_id: str, match: dict, winner: str, reason: str):
+        match["signal"] = False
+        match["wins"][winner] += 1
+        updates = [
+            (
+                player_socket,
+                {
+                    "type": "round_result",
+                    "round": match["round"],
+                    "winner": winner,
+                    "reason": reason,
+                    "your_round_wins": match["wins"][player],
+                    "opponent_round_wins": match["wins"][next(name for name in match["players"] if name != player)],
+                },
+            )
+            for player, player_socket in match["players"].items()
+        ]
+        if match["wins"][winner] == 2:
+            finished = self._remove_match(game_id, match)
+            updates.extend(
+                (
+                    finished["players"][player],
+                    {"type": "result", "result": "win" if player == winner else "lose", "reason": reason},
+                )
+                for player in match["players"]
+            )
+            return updates, finished
+        match["round"] += 1
+        match["ready"].clear()
+        updates.extend(
+            (player_socket, {"type": "ready_required", "round": match["round"]})
+            for player_socket in match["players"].values()
+        )
+        return updates, None
+
+    async def leave(self, game: str, username: str, websocket: WebSocket):
+        async with self._lock:
+            queue = self.waiting[game]
+            queue[:] = [
+                (name, waiting_socket)
+                for name, waiting_socket in queue
+                if not (name == username and waiting_socket is websocket)
+            ]
+            game_id = self.player_matches.get((game, username))
+            match = self.matches.get(game_id)
+            if not match or match["players"].get(username) is not websocket:
+                finished = None
+                waiting_players = list(queue)
+            else:
+                opponent = next(player for player in match["players"] if player != username)
+                finished = self._remove_match(game_id, match)
+                task = finished.get("duel_task")
+                if task and not task.done():
+                    task.cancel()
+                waiting_players = list(queue)
+        if finished:
+            await self._send(
+                finished["players"][opponent],
+                {"type": "result", "result": "win", "reason": "opponent_disconnected"},
+            )
+            await self._close(finished["players"][opponent], 4001, "Đối thủ đã rời trận.")
+        await self._broadcast_waiting(game, waiting_players)
+
+    def _remove_match(self, game_id: str, match: dict) -> dict:
+        self.matches.pop(game_id, None)
+        for player in match["players"]:
+            self.player_matches.pop((match["game"], player), None)
+        return match
+
+    async def _broadcast_match(self, game_id: str, event: dict):
+        match = self.matches.get(game_id)
+        if match:
+            await asyncio.gather(*(
+                self._send(player_socket, event)
+                for player_socket in match["players"].values()
+            ))
+
+    async def _broadcast_waiting(self, game: str, players: list[tuple[str, WebSocket]]):
+        await asyncio.gather(*(
+            self._send(player_socket, {"type": "waiting", "players_waiting": len(players)})
+            for _, player_socket in players
+        ))
+
+    async def _close_match(self, match: dict, code: int, reason: str):
+        await asyncio.gather(*(
+            self._close(player_socket, code, reason)
+            for player_socket in match["players"].values()
+        ))
+
+    @staticmethod
+    async def _send(websocket: WebSocket, event: dict):
+        try:
+            await websocket.send_json(event)
+        except (RuntimeError, WebSocketDisconnect, WebSocketDisconnected):
+            logger.debug("Could not send quick-game event.")
+
+    @staticmethod
+    async def _close(websocket: WebSocket, code: int, reason: str):
+        try:
+            await websocket.close(code=code, reason=reason)
+        except (RuntimeError, WebSocketDisconnect, WebSocketDisconnected):
+            logger.debug("Could not close quick-game connection.")
+
+
+game_manager = TetrisMatchManager()
+quick_game_manager = QuickGameMatchManager()
+
+
+async def record_world_game(game_id: str, players: tuple[str, ...]):
+    if len(players) != 2 or players[0] == players[1]:
+        logger.error("Skipped world-game recording for invalid match %s.", game_id)
+        return
+    participants = tuple(sorted(players))
+    try:
+        await world_game_collection.insert_one({
+            "_id": game_id,
+            "room": private_room_id(*participants),
+            "players": list(participants),
+            "completed_at": datetime.datetime.now(datetime.timezone.utc),
+        })
+    except DuplicateKeyError:
+        return
+    except PyMongoError:
+        logger.exception("Could not record completed quick game %s.", game_id)
+
+
+@app.websocket("/ws/tetris")
+async def tetris_websocket_endpoint(websocket: WebSocket):
+    protocols = [
+        protocol.strip()
+        for protocol in websocket.headers.get("sec-websocket-protocol", "").split(",")
+    ]
+    token = next(
+        (protocol.removeprefix("bearer.") for protocol in protocols if protocol.startswith("bearer.")),
+        "",
+    )
+    try:
+        username = decode_access_token(token)
+    except HTTPException:
+        await websocket.close(code=4401, reason="Vui lòng đăng nhập lại.")
+        return
+    try:
+        if not await user_collection.find_one({"username": username}, {"_id": 1}):
+            await websocket.close(code=4401, reason="Tài khoản không còn tồn tại.")
+            return
+    except PyMongoError:
+        logger.exception("Could not validate a Tetris player.")
+        await websocket.close(code=1011, reason="Không thể kết nối cơ sở dữ liệu.")
+        return
+
+    await websocket.accept(subprotocol="tetris")
+    completed_match = None
+    try:
+        await game_manager.join(username, websocket)
+        while True:
+            event = await websocket.receive_json()
+            if completed_match is None:
+                game_id = game_manager.player_matches.get(username)
+                match = game_manager.matches.get(game_id)
+                if match:
+                    completed_match = (game_id, tuple(match["players"]))
+            if not isinstance(event, dict):
+                await websocket.send_json({"type": "error", "message": "Dữ liệu trò chơi không hợp lệ."})
+            elif event.get("type") == "score":
+                await game_manager.update_score(username, websocket, event.get("score"))
+            elif event.get("type") == "game_over":
+                await game_manager.finish(username, websocket, event.get("score"))
+            else:
+                await websocket.send_json({"type": "error", "message": "Sự kiện trò chơi không được hỗ trợ."})
+            if completed_match and completed_match[0] not in game_manager.matches:
+                await record_world_game(*completed_match)
+                completed_match = None
+    except (WebSocketDisconnect, WebSocketDisconnected):
+        pass
+    except PyMongoError:
+        logger.exception("Tetris WebSocket operation failed.")
+        try:
+            await websocket.close(code=1011, reason="Lỗi xử lý trò chơi.")
+        except RuntimeError:
+            pass
+    finally:
+        if completed_match is None:
+            game_id = game_manager.player_matches.get(username)
+            match = game_manager.matches.get(game_id)
+            if match:
+                completed_match = (game_id, tuple(match["players"]))
+        await game_manager.leave(username, websocket)
+        if completed_match and completed_match[0] not in game_manager.matches:
+            await record_world_game(*completed_match)
+
+
+@app.websocket("/ws/games/{game}")
+async def quick_game_websocket_endpoint(websocket: WebSocket, game: str):
+    if game not in quick_game_manager.game_names:
+        await websocket.close(code=4404, reason="Trò chơi không tồn tại.")
+        return
+    protocols = [
+        protocol.strip()
+        for protocol in websocket.headers.get("sec-websocket-protocol", "").split(",")
+    ]
+    token = next(
+        (protocol.removeprefix("bearer.") for protocol in protocols if protocol.startswith("bearer.")),
+        "",
+    )
+    try:
+        username = decode_access_token(token)
+    except HTTPException:
+        await websocket.close(code=4401, reason="Vui lòng đăng nhập lại.")
+        return
+    try:
+        if not await user_collection.find_one({"username": username}, {"_id": 1}):
+            await websocket.close(code=4401, reason="Tài khoản không còn tồn tại.")
+            return
+    except PyMongoError:
+        logger.exception("Could not validate a quick-game player.")
+        await websocket.close(code=1011, reason="Không thể kết nối cơ sở dữ liệu.")
+        return
+
+    await websocket.accept(subprotocol="arcade")
+    completed_match = None
+    try:
+        await quick_game_manager.join(game, username, websocket)
+        while True:
+            event = await websocket.receive_json()
+            if not isinstance(event, dict):
+                await websocket.send_json({"type": "error", "message": "Dữ liệu trò chơi không hợp lệ."})
+                continue
+            if completed_match is None:
+                game_id = quick_game_manager.player_matches.get((game, username))
+                match = quick_game_manager.matches.get(game_id)
+                if match:
+                    completed_match = (game_id, tuple(match["players"]))
+            await quick_game_manager.handle(game, username, websocket, event)
+            if completed_match and completed_match[0] not in quick_game_manager.matches:
+                await record_world_game(*completed_match)
+                completed_match = None
+    except (WebSocketDisconnect, WebSocketDisconnected):
+        pass
+    except PyMongoError:
+        logger.exception("Quick-game WebSocket operation failed.")
+        try:
+            await websocket.close(code=1011, reason="Lỗi xử lý trò chơi.")
+        except RuntimeError:
+            pass
+    finally:
+        if completed_match is None:
+            game_id = quick_game_manager.player_matches.get((game, username))
+            match = quick_game_manager.matches.get(game_id)
+            if match:
+                completed_match = (game_id, tuple(match["players"]))
+        await quick_game_manager.leave(game, username, websocket)
+        if completed_match and completed_match[0] not in quick_game_manager.matches:
+            await record_world_game(*completed_match)
+
+
+async def send_socket_error(websocket: WebSocket, message: str):
+    await websocket.send_json({"type": "error", "message": message})
+
+
+@app.websocket("/ws/{room}/{username}")
+async def websocket_endpoint(
+    websocket: WebSocket,
+    room: str,
+    username: str,
+):
+    protocols = [
+        protocol.strip()
+        for protocol in websocket.headers.get("sec-websocket-protocol", "").split(",")
+    ]
+    token = next(
+        (protocol.removeprefix("bearer.") for protocol in protocols if protocol.startswith("bearer.")),
+        "",
+    )
+    try:
+        token_username = decode_access_token(token)
+    except HTTPException:
+        await websocket.close(code=4401, reason="Vui lòng đăng nhập lại.")
+        return
+    if not hmac.compare_digest(token_username, username):
+        await websocket.close(code=4403, reason="Tài khoản không khớp.")
+        return
+    try:
+        room_access = await is_room_member(room, username)
+    except HTTPException as exc:
+        await websocket.close(
+            code=1011 if exc.status_code == 503 else 4403,
+            reason="Không thể xác thực cuộc trò chuyện.",
+        )
+        return
+    if not room_access:
+        await websocket.close(code=4403, reason="Bạn không thuộc cuộc trò chuyện này.")
+        return
+    try:
+        if not await user_collection.find_one({"username": username}, {"_id": 1}):
+            await websocket.close(code=4401, reason="Tài khoản không còn tồn tại.")
+            return
+    except PyMongoError:
+        logger.exception("Could not validate a WebSocket user.")
+        await websocket.close(code=1011, reason="Không thể kết nối cơ sở dữ liệu.")
+        return
+
+    await manager.connect(room, username, websocket)
+    try:
+        for online_username in await manager.online_users(room):
+            await manager.broadcast_to_room(
+                room, {"type": "presence", "username": online_username, "online": True}
+            )
+        while True:
+            data = await websocket.receive_json()
+            if not isinstance(data, dict):
+                await send_socket_error(websocket, "Dữ liệu gửi lên không hợp lệ.")
+                continue
+            msg_type = data.get("type", "chat")
+
+            if msg_type == "ping":
+                # Heartbeat: client gửi định kỳ để giữ kết nối và phát hiện
+                # kết nối chết lặng (half-open) sớm hơn TCP timeout.
+                try:
+                    await websocket.send_json({"type": "pong"})
+                except (WebSocketDisconnect, WebSocketDisconnected, RuntimeError):
+                    break
+            elif msg_type == "typing":
+                is_typing = data.get("is_typing")
+                if not isinstance(is_typing, bool):
+                    await send_socket_error(websocket, "Trạng thái đang nhập không hợp lệ.")
+                    continue
+                await manager.broadcast_to_room(room, {
+                    "type": "typing",
+                    "username": username,
+                    "is_typing": is_typing,
+                })
+            elif msg_type == "pin_message":
+                message_id = data.get("message_id")
+                pinned = data.get("pinned")
+                if not isinstance(message_id, str) or not ObjectId.is_valid(message_id):
+                    await send_socket_error(websocket, "Mã tin nhắn không hợp lệ.")
+                    continue
+                if not isinstance(pinned, bool):
+                    await send_socket_error(websocket, "Trạng thái ghim không hợp lệ.")
+                    continue
+                pin_query = {
+                    "_id": ObjectId(message_id),
+                    "room": room,
+                    "is_deleted": {"$ne": True},
+                }
+                result = await message_collection.update_one(
+                    pin_query, {"$set": {"is_pinned": pinned, "pinned_by": username}}
+                )
+                if not result.matched_count:
+                    await send_socket_error(websocket, "Tin nhắn không còn khả dụng để ghim.")
+                    continue
+                await manager.broadcast_to_room(room, {
+                    "type": "pin_update",
+                    "_id": message_id,
+                    "is_pinned": pinned,
+                    "pinned_by": username,
+                })
+            elif msg_type == "chat":
+                content = data.get("content")
+                if not isinstance(content, str) or not content.strip() or len(content) > 2000:
+                    await send_socket_error(websocket, "Tin nhắn phải có từ 1 đến 2000 ký tự.")
+                    continue
+                if not await allow_chat_message(room, username):
+                    await send_socket_error(websocket, "Bạn gửi tin quá nhanh. Vui lòng chờ vài giây.")
+                    continue
+                reply_to = None
+                reply_to_id = data.get("reply_to")
+                if reply_to_id is not None:
+                    if not isinstance(reply_to_id, str) or not ObjectId.is_valid(reply_to_id):
+                        await send_socket_error(websocket, "Tin nhắn được trả lời không hợp lệ.")
+                        continue
+                    parent_message = await message_collection.find_one({
+                        "_id": ObjectId(reply_to_id),
+                        "room": room,
+                        "is_deleted": {"$ne": True},
+                    })
+                    if not parent_message:
+                        await send_socket_error(websocket, "Tin nhắn gốc không còn khả dụng.")
+                        continue
+                    reply_to = {
+                        "id": str(parent_message["_id"]),
+                        "sender": parent_message.get("sender", ""),
+                        "content": parent_message.get("content", "")[:240],
+                    }
+                message = {
+                    "type": "chat",
+                    "room": room,
+                    "sender": username,
+                    "content": content.strip(),
+                    "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M"),
+                    "created_at": datetime.datetime.now(datetime.timezone.utc),
+                    "is_edited": False,
+                    "is_deleted": False,
+                    "is_pinned": False,
+                    "delivered_to": [],
+                    "read_by": {},
+                }
+                mentions = extract_mentions(content)
+                if mentions:
+                    message["mentions"] = mentions
+                if reply_to:
+                    message["reply_to"] = reply_to
+                result = await message_collection.insert_one(message)
+                message["_id"] = str(result.inserted_id)
+                message["created_at"] = message["created_at"].isoformat()
+                await manager.broadcast_to_room(room, message)
+            elif msg_type == "message_delivered":
+                message_id = data.get("message_id")
+                if not isinstance(message_id, str) or not ObjectId.is_valid(message_id):
+                    await send_socket_error(websocket, "Mã tin nhắn không hợp lệ.")
+                    continue
+                message_query = {
+                    "_id": ObjectId(message_id),
+                    "room": room,
+                    "sender": {"$ne": username},
+                    "is_deleted": {"$ne": True},
+                }
+                message = await message_collection.find_one(message_query, {"_id": 1})
+                if not message:
+                    continue
+                await message_collection.update_one(
+                    message_query,
+                    {"$addToSet": {"delivered_to": username}},
+                )
+                updated_message = await message_collection.find_one(
+                    {"_id": ObjectId(message_id), "room": room},
+                    {"delivered_to": 1},
+                )
+                delivered_to = updated_message.get("delivered_to", []) if updated_message else []
+                await manager.broadcast_to_room(room, {
+                    "type": "delivery_receipt",
+                    "message_id": message_id,
+                    "recipient": username,
+                    "delivered_to": delivered_to,
+                })
+            elif msg_type == "reaction":
+                message_id = data.get("message_id")
+                emoji = data.get("emoji")
+                if not isinstance(message_id, str) or not ObjectId.is_valid(message_id):
+                    await send_socket_error(websocket, "Mã tin nhắn không hợp lệ.")
+                    continue
+                if not isinstance(emoji, str) or emoji not in MESSAGE_REACTIONS:
+                    await send_socket_error(websocket, "Cảm xúc không được hỗ trợ.")
+                    continue
+
+                message_query = {
+                    "_id": ObjectId(message_id),
+                    "room": room,
+                    "is_deleted": {"$ne": True},
+                }
+                message = await message_collection.find_one(message_query)
+                if not message:
+                    await send_socket_error(websocket, "Tin nhắn không còn khả dụng để thả cảm xúc.")
+                    continue
+                reaction_key = hashlib.sha256(username.encode("utf-8")).hexdigest()
+                existing_reaction = message.get("reactions", {}).get(reaction_key)
+                update = (
+                    {"$unset": {f"reactions.{reaction_key}": ""}}
+                    if existing_reaction and existing_reaction.get("emoji") == emoji
+                    else {
+                        "$set": {
+                            f"reactions.{reaction_key}": {
+                                "username": username,
+                                "emoji": emoji,
+                            }
+                        }
+                    }
+                )
+                result = await message_collection.update_one(message_query, update)
+                if not result.matched_count:
+                    await send_socket_error(websocket, "Tin nhắn không còn khả dụng để thả cảm xúc.")
+                    continue
+                updated_message = await message_collection.find_one(message_query, {"reactions": 1})
+                if not updated_message:
+                    await send_socket_error(websocket, "Tin nhắn không còn khả dụng để thả cảm xúc.")
+                    continue
+                await manager.broadcast_to_room(room, {
+                    "type": "reaction_update",
+                    "_id": message_id,
+                    "reactions": build_message_reaction_summary(updated_message.get("reactions", {})),
+                })
+            elif msg_type == "call_signal":
+                action = data.get("action")
+                call_id = data.get("call_id")
+                if (
+                    not isinstance(action, str)
+                    or action not in {
+                        "invite", "join", "reject", "leave",
+                        "offer", "answer", "ice",
+                    }
+                    or not isinstance(call_id, str)
+                    or len(call_id) > 36
+                ):
+                    await send_socket_error(websocket, "Dữ liệu cuộc gọi không hợp lệ.")
+                    continue
+                try:
+                    call_id = str(uuid.UUID(call_id))
+                except ValueError:
+                    await send_socket_error(websocket, "Mã cuộc gọi không hợp lệ.")
+                    continue
+
+                if action == "invite":
+                    if not await call_manager.start(room, call_id, username):
+                        await send_socket_error(websocket, "Cuộc gọi này đã được tạo.")
+                        continue
+                    await manager.broadcast_to_room(room, {
+                        "type": "call_signal",
+                        "action": "invite",
+                        "call_id": call_id,
+                        "sender": username,
+                    })
+                elif action == "join":
+                    joined, participants = await call_manager.join(room, call_id, username)
+                    if not joined:
+                        message = (
+                            f"Cuộc gọi nhóm đã đủ {MAX_CALL_PARTICIPANTS} người."
+                            if participants else "Cuộc gọi không còn hoạt động."
+                        )
+                        await send_socket_error(websocket, message)
+                        continue
+                    await manager.broadcast_to_room(room, {
+                        "type": "call_signal",
+                        "action": "join",
+                        "call_id": call_id,
+                        "sender": username,
+                    })
+                elif action == "reject":
+                    if not await call_manager.exists(room, call_id):
+                        continue
+                    await manager.broadcast_to_room(room, {
+                        "type": "call_signal",
+                        "action": "reject",
+                        "call_id": call_id,
+                        "sender": username,
+                    })
+                elif action == "leave":
+                    left, _ = await call_manager.leave(room, call_id, username)
+                    if left:
+                        await manager.broadcast_to_room(room, {
+                            "type": "call_signal",
+                            "action": "peer_left",
+                            "call_id": call_id,
+                            "sender": username,
+                        })
+                elif action in {"offer", "answer", "ice"}:
+                    target = data.get("target")
+                    if not isinstance(target, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{3,30}", target):
+                        await send_socket_error(websocket, "Người nhận tín hiệu cuộc gọi không hợp lệ.")
+                        continue
+                    if not await call_manager.can_signal(room, call_id, username, target):
+                        await send_socket_error(websocket, "Người tham gia không thuộc cuộc gọi này.")
+                        continue
+                    event = {
+                        "type": "call_signal",
+                        "action": action,
+                        "call_id": call_id,
+                        "sender": username,
+                        "target": target,
+                    }
+                    if action in {"offer", "answer"}:
+                        description = data.get("description")
+                        if (
+                            not isinstance(description, dict)
+                            or description.get("type") != action
+                            or not isinstance(description.get("sdp"), str)
+                            or len(description["sdp"]) > 100_000
+                        ):
+                            await send_socket_error(websocket, "Mô tả kết nối cuộc gọi không hợp lệ.")
+                            continue
+                        event["description"] = {
+                            "type": action,
+                            "sdp": description["sdp"],
+                        }
+                    else:
+                        candidate = data.get("candidate")
+                        if (
+                            not isinstance(candidate, dict)
+                            or not isinstance(candidate.get("candidate"), str)
+                            or len(candidate["candidate"]) > 4096
+                            or (
+                                candidate.get("sdpMid") is not None
+                                and (
+                                    not isinstance(candidate["sdpMid"], str)
+                                    or len(candidate["sdpMid"]) > 256
+                                )
+                            )
+                            or (
+                                candidate.get("sdpMLineIndex") is not None
+                                and (
+                                    isinstance(candidate["sdpMLineIndex"], bool)
+                                    or not isinstance(candidate["sdpMLineIndex"], int)
+                                    or not 0 <= candidate["sdpMLineIndex"] <= 255
+                                )
+                            )
+                        ):
+                            await send_socket_error(websocket, "Tín hiệu mạng cuộc gọi không hợp lệ.")
+                            continue
+                        event["candidate"] = {
+                            "candidate": candidate["candidate"],
+                            "sdpMid": candidate.get("sdpMid"),
+                            "sdpMLineIndex": candidate.get("sdpMLineIndex"),
+                        }
+                    if not await manager.send_to_user_in_room(room, target, event):
+                        await send_socket_error(websocket, "Người tham gia đã ngắt kết nối.")
+            elif msg_type == "music_sync":
+                action = data.get("action")
+                if not isinstance(action, str) or action not in {"invite", "join", "decline", "state", "leave"}:
+                    await send_socket_error(websocket, "Thao tác nghe/xem chung không hợp lệ.")
+                    continue
+                if action == "invite" and not any(
+                    online_username != username
+                    for online_username in await manager.online_users(room)
+                ):
+                    await send_socket_error(
+                        websocket,
+                        "Cần có ít nhất một thành viên đang mở cuộc trò chuyện này để nhận lời mời nghe/xem chung.",
+                    )
+                    continue
+                event = {"type": "music_sync", "action": action, "sender": username}
+                if action in {"invite", "state"}:
+                    video_id = data.get("video_id")
+                    playlist_id = data.get("playlist_id")
+                    title = data.get("title", "")
+                    position = data.get("position", 0)
+                    playback_state = data.get("playback_state")
+                    valid_video_id = isinstance(video_id, str) and re.fullmatch(
+                        r"[A-Za-z0-9_-]{11}", video_id
+                    )
+                    valid_playlist_id = isinstance(playlist_id, str) and re.fullmatch(
+                        r"[A-Za-z0-9_-]{10,100}", playlist_id
+                    )
+                    if (
+                        not valid_video_id and not valid_playlist_id
+                    ) or (
+                        video_id not in (None, "") and not valid_video_id
+                    ) or (
+                        playlist_id not in (None, "") and not valid_playlist_id
+                    ):
+                        await send_socket_error(websocket, "Video hoặc playlist YouTube không hợp lệ.")
+                        continue
+                    if not isinstance(title, str) or len(title) > 100:
+                        await send_socket_error(websocket, "Tên nội dung nghe/xem chung không hợp lệ.")
+                        continue
+                    if (
+                        isinstance(position, bool)
+                        or not isinstance(position, (int, float))
+                        or not 0 <= position <= 86400
+                        or not isinstance(playback_state, str)
+                        or playback_state not in {"playing", "paused", "ended"}
+                    ):
+                        await send_socket_error(websocket, "Trạng thái phát nội dung không hợp lệ.")
+                        continue
+                    event.update({
+                        "video_id": video_id if valid_video_id else "",
+                        "playlist_id": playlist_id if valid_playlist_id else "",
+                        "title": title,
+                        "position": position,
+                        "playback_state": playback_state,
+                    })
+                await manager.broadcast_to_room(room, event)
+            elif msg_type in {"edit_message", "delete_message"}:
+                message_id = data.get("message_id")
+                if not isinstance(message_id, str) or not ObjectId.is_valid(message_id):
+                    await send_socket_error(websocket, "Mã tin nhắn không hợp lệ.")
+                    continue
+                query = {"_id": ObjectId(message_id), "room": room, "sender": username}
+                if msg_type == "edit_message":
+                    new_content = data.get("new_content")
+                    if not isinstance(new_content, str) or not new_content.strip() or len(new_content) > 2000:
+                        await send_socket_error(websocket, "Tin nhắn phải có từ 1 đến 2000 ký tự.")
+                        continue
+                    update = {"$set": {"content": new_content.strip(), "is_edited": True}}
+                    event = {"type": msg_type, "_id": message_id, "new_content": new_content.strip()}
+                else:
+                    update = {"$set": {"content": "Tin nhắn đã được thu hồi", "is_deleted": True, "is_pinned": False}}
+                    update["$unset"] = {"reactions": ""}
+                    event = {"type": msg_type, "_id": message_id}
+                result = await message_collection.update_one(query, update)
+                if not result.matched_count:
+                    await send_socket_error(websocket, "Không tìm thấy tin nhắn của bạn.")
+                    continue
+                await manager.broadcast_to_room(room, event)
+            else:
+                await send_socket_error(websocket, "Loại dữ liệu không được hỗ trợ.")
+    except (WebSocketDisconnect, WebSocketDisconnected):
+        pass
+    except PyMongoError:
+        logger.exception("WebSocket database operation failed.")
+        try:
+            await websocket.close(code=1011, reason="Không thể lưu tin nhắn.")
+        except RuntimeError:
+            pass
+    finally:
+        if await manager.disconnect(room, username, websocket):
+            for call_id, _ in await call_manager.disconnect(room, username):
+                try:
+                    await manager.broadcast_to_room(room, {
+                        "type": "call_signal",
+                        "action": "peer_left",
+                        "call_id": call_id,
+                        "sender": username,
+                    })
+                except (RuntimeError, WebSocketDisconnect, WebSocketDisconnected):
+                    logger.debug("Could not broadcast a call update for %s.", username)
+            try:
+                await manager.broadcast_to_room(
+                    room, {"type": "presence", "username": username, "online": False}
+                )
+            except (RuntimeError, WebSocketDisconnect, WebSocketDisconnected):
+                logger.debug("Could not broadcast a presence update for %s.", username)
+
+
+@app.post("/api/groups")
+async def create_group(
+    data: GroupCreateSchema,
+    current_user: Annotated[str, Depends(get_current_username)],
+):
+    members = list(dict.fromkeys([*data.members, current_user]))
+    if len(members) < 2:
+        raise HTTPException(status_code=400, detail="Nhóm phải có ít nhất 2 thành viên.")
+    try:
+        registered_members = await user_collection.find(
+            {"username": {"$in": members}}, {"username": 1, "_id": 0}
+        ).to_list(length=50)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể xác thực thành viên nhóm.") from exc
+    registered_usernames = {user["username"] for user in registered_members}
+    if registered_usernames != set(members):
+        raise HTTPException(status_code=400, detail="Một hoặc nhiều tài khoản không tồn tại.")
+
+    group_id = f"group_{uuid.uuid4().hex}"
+    group_doc = {
+        "_id": group_id,
+        "name": data.name,
+        "created_by": current_user,
+        "members": members,
+        "created_at": datetime.datetime.now(datetime.timezone.utc),
+    }
+    try:
+        await database["groups"].insert_one(group_doc)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tạo nhóm.") from exc
+    return {"id": group_id, "name": data.name, "members": members}
+
+
+@app.get("/api/groups")
+async def get_my_groups(current_user: Annotated[str, Depends(get_current_username)]):
+    try:
+        cursor = database["groups"].find({"members": current_user}).sort("created_at", -1)
+        groups = await cursor.to_list(length=100)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải danh sách nhóm.") from exc
+    return [
+        {
+            "id": group["_id"],
+            "name": group["name"],
+            "members": group.get("members", []),
+            "created_by": group.get("created_by", ""),
+        }
+        for group in groups
+    ]
+
+
+@app.get("/api/groups/{group_id}/messages")
+async def get_group_messages(
+    group_id: str,
+    current_user: Annotated[str, Depends(get_current_username)],
+    limit: int = Query(default=100, ge=1, le=200),
+    before: str | None = Query(default=None),
+):
+    group_query: dict = {"$or": [{"room": group_id}, {"room_id": group_id}]}
+    if before is not None:
+        if not ObjectId.is_valid(before):
+            raise HTTPException(status_code=400, detail="Mã tin nhắn phân trang không hợp lệ.")
+        group_query["_id"] = {"$lt": ObjectId(before)}
+    try:
+        group = await database["groups"].find_one({"_id": group_id, "members": current_user})
+        if not group:
+            raise HTTPException(status_code=403, detail="Bạn không có quyền truy cập nhóm này.")
+        cursor = (
+            message_collection.find(group_query)
+            .sort("_id", -1)
+            .limit(limit)
+        )
+        messages = await cursor.to_list(length=limit)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải tin nhắn nhóm.") from exc
+    for message in messages:
+        message.setdefault("room", group_id)
+        present_message(message)
+    messages.reverse()
+    return messages
+
+
+@app.get("/api/groups/{group_id}/perspective-topics")
+async def get_perspective_topics(
+    group_id: str,
+    current_user: Annotated[str, Depends(get_current_username)],
+):
+    await require_perspective_group(group_id, current_user)
+    try:
+        topics = (
+            await perspective_topic_collection.find({"room": group_id})
+            .sort("created_at", -1)
+            .limit(30)
+            .to_list(length=30)
+        )
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tải các chủ đề đổi góc nhìn.") from exc
+    return [present_perspective_topic(topic, current_user) for topic in topics]
+
+
+@app.post("/api/groups/{group_id}/perspective-topics", status_code=201)
+async def create_perspective_topic(
+    group_id: str,
+    data: PerspectiveTopicSchema,
+    current_user: Annotated[str, Depends(get_current_username)],
+):
+    group = await require_perspective_group(group_id, current_user)
+    members = group.get("members", [])
+    if len(members) < 2:
+        raise HTTPException(status_code=400, detail="Cần ít nhất hai thành viên để đổi góc nhìn.")
+    now = datetime.datetime.now(datetime.timezone.utc)
+    topic = {
+        "_id": uuid.uuid4().hex,
+        "room": group_id,
+        "title": data.title,
+        "situation": data.situation,
+        "initial_thought": data.initial_thought,
+        "creator": current_user,
+        "members": members,
+        "roles": assign_perspective_roles(members),
+        "responses": {},
+        "status": "active",
+        "created_at": now,
+    }
+    try:
+        await perspective_topic_collection.insert_one(topic)
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể tạo chủ đề đổi góc nhìn.") from exc
+    return present_perspective_topic(topic, current_user)
+
+
+@app.post("/api/groups/{group_id}/perspective-topics/{topic_id}/responses")
+async def submit_perspective_response(
+    group_id: str,
+    topic_id: str,
+    data: PerspectiveResponseSchema,
+    current_user: Annotated[str, Depends(get_current_username)],
+):
+    await require_perspective_group(group_id, current_user)
+    try:
+        topic = await perspective_topic_collection.find_one({"_id": topic_id, "room": group_id})
+        if not topic:
+            raise HTTPException(status_code=404, detail="Không tìm thấy chủ đề đổi góc nhìn.")
+        if current_user not in topic.get("members", []):
+            raise HTTPException(status_code=403, detail="Bạn không tham gia chủ đề này.")
+        if topic.get("status") != "active":
+            raise HTTPException(status_code=409, detail="Chủ đề đã được mở gương, không thể sửa câu trả lời.")
+
+        result = await perspective_topic_collection.update_one(
+            {"_id": topic_id, "room": group_id, "status": "active"},
+            {
+                "$set": {
+                    f"responses.{perspective_response_key(current_user)}": data.model_dump()
+                }
+            },
+        )
+        if not result.matched_count:
+            raise HTTPException(status_code=409, detail="Chủ đề vừa được mở gương.")
+
+        topic = await perspective_topic_collection.find_one({"_id": topic_id, "room": group_id})
+        if len(topic.get("responses", {})) == len(topic.get("members", [])):
+            await perspective_topic_collection.update_one(
+                {"_id": topic_id, "room": group_id, "status": "active"},
+                {
+                    "$set": {
+                        "status": "revealed",
+                        "revealed_at": datetime.datetime.now(datetime.timezone.utc),
+                    }
+                },
+            )
+            topic = await perspective_topic_collection.find_one({"_id": topic_id, "room": group_id})
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể lưu câu trả lời đổi góc nhìn.") from exc
+    return present_perspective_topic(topic, current_user)
+
+
+UPLOAD_TYPES = {
+    "image/jpeg": (".jpg", lambda data: data.startswith(b"\xff\xd8\xff")),
+    "image/png": (".png", lambda data: data.startswith(b"\x89PNG\r\n\x1a\n")),
+    "image/gif": (".gif", lambda data: data.startswith((b"GIF87a", b"GIF89a"))),
+    "image/webp": (
+        ".webp",
+        lambda data: len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] == b"WEBP",
+    ),
+    "video/mp4": (".mp4", lambda data: len(data) >= 8 and data[4:8] == b"ftyp"),
+    "video/webm": (".webm", lambda data: data.startswith(b"\x1a\x45\xdf\xa3")),
+    "audio/mpeg": (".mp3", lambda data: data.startswith((b"ID3", b"\xff\xfb", b"\xff\xf3", b"\xff\xf2"))),
+    "audio/mp3": (".mp3", lambda data: data.startswith((b"ID3", b"\xff\xfb", b"\xff\xf3", b"\xff\xf2"))),
+    "audio/ogg": (".ogg", lambda data: data.startswith(b"OggS")),
+    "audio/wav": (".wav", lambda data: len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] == b"WAVE"),
+    "audio/webm": (".webm", lambda data: data.startswith(b"\x1a\x45\xdf\xa3")),
+    "audio/mp4": (".m4a", lambda data: len(data) >= 8 and data[4:8] == b"ftyp"),
+}
+
+
+@app.post("/api/upload", status_code=201)
+async def upload_file(
+    request: Request,
+    file: Annotated[UploadFile, File()],
+    _: Annotated[str, Depends(get_current_username)],
+):
+    temporary_path: Path | None = None
+    normalized_content_type = (getattr(file, "content_type", "") or "").split(";")[0].strip().lower()
+    inferred_extension = ""
+    filename_value = getattr(file, "filename", None)
+    if filename_value:
+        suffix = Path(str(filename_value)).suffix.lower()
+        if suffix in {".jpg", ".jpeg", ".png", ".gif", ".webp", ".mp4", ".webm", ".mp3", ".ogg", ".wav", ".m4a"}:
+            inferred_extension = suffix
+
+    try:
+        content_length = request.headers.get("content-length")
+        if content_length and content_length.isdigit() and int(content_length) > MAX_UPLOAD_BYTES + 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Tệp vượt quá giới hạn 20 MB.")
+
+        upload_type = UPLOAD_TYPES.get(normalized_content_type)
+        if not upload_type and inferred_extension:
+            upload_type = {
+                ".jpg": (".jpg", lambda data: data.startswith(b"\xff\xd8\xff")),
+                ".jpeg": (".jpg", lambda data: data.startswith(b"\xff\xd8\xff")),
+                ".png": (".png", lambda data: data.startswith(b"\x89PNG\r\n\x1a\n")),
+                ".gif": (".gif", lambda data: data.startswith((b"GIF87a", b"GIF89a"))),
+                ".webp": (".webp", lambda data: len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] == b"WEBP"),
+                ".mp4": (".mp4", lambda data: len(data) >= 8 and data[4:8] == b"ftyp"),
+                ".webm": (".webm", lambda data: data.startswith(b"\x1a\x45\xdf\xa3")),
+                ".mp3": (".mp3", lambda data: data.startswith((b"ID3", b"\xff\xfb", b"\xff\xf3", b"\xff\xf2"))),
+                ".ogg": (".ogg", lambda data: data.startswith(b"OggS")),
+                ".wav": (".wav", lambda data: len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] == b"WAVE"),
+                ".m4a": (".m4a", lambda data: len(data) >= 8 and data[4:8] == b"ftyp"),
+            }.get(inferred_extension)
+
+        if not upload_type:
+            raise HTTPException(status_code=400, detail="Định dạng tệp không được hỗ trợ.")
+
+        UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        extension, signature_matches = upload_type
+        total_size = 0
+        signature = bytearray()
+        with tempfile.NamedTemporaryFile(dir=UPLOAD_DIR, suffix=".tmp", delete=False) as temporary_file:
+            temporary_path = Path(temporary_file.name)
+            while chunk := await file.read(64 * 1024):
+                total_size += len(chunk)
+                if total_size > MAX_UPLOAD_BYTES:
+                    raise HTTPException(status_code=413, detail="Tệp vượt quá giới hạn 20 MB.")
+                signature.extend(chunk[: max(0, 12 - len(signature))])
+                temporary_file.write(chunk)
+        if not signature or not signature_matches(signature):
+            raise HTTPException(status_code=400, detail="Nội dung tệp không khớp với định dạng đã chọn.")
+        filename = f"{uuid.uuid4().hex}{extension}"
+        os.replace(temporary_path, UPLOAD_DIR / filename)
+        temporary_path = None
+    finally:
+        if temporary_path and temporary_path.exists():
+            temporary_path.unlink()
+        await file.close()
+
+    media_category = (
+        "image" if normalized_content_type.startswith("image/")
+        else "audio" if normalized_content_type.startswith("audio/")
+        else "video"
+    )
+    if media_category == "video" and inferred_extension in {".mp3", ".wav", ".ogg", ".m4a"}:
+        media_category = "audio"
+
+    return {
+        "url": f"/uploads/{filename}",
+        "type": media_category,
+    }
+
+
+@app.get("/uploads/{filename}")
+async def get_uploaded_file(
+    filename: str,
+    username: Annotated[str, Depends(get_current_username)],
+):
+    if not re.fullmatch(
+        r"(?:[a-f0-9]{32}|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})\.(?:jpeg|jpg|png|gif|webp|mp4|webm|mp3|ogg|wav|m4a)",
+        filename,
+    ):
+        raise HTTPException(status_code=404, detail="Không tìm thấy tệp.")
+    file_path = UPLOAD_DIR / filename
+    upload_url = f"/uploads/{filename}"
+    try:
+        avatar_owner = await user_collection.find_one({"avatar_url": upload_url}, {"_id": 1})
+        message = None
+        if not avatar_owner:
+            message = await message_collection.find_one(
+                {
+                    "content": upload_url,
+                    "$or": [{"room": {"$exists": True}}, {"room_id": {"$exists": True}}],
+                },
+                {"room": 1, "room_id": 1},
+            )
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Không thể xác thực quyền xem tệp.") from exc
+    room = message.get("room", message.get("room_id", "")) if message else ""
+    is_authorized = bool(avatar_owner) or (
+        bool(message) and await is_room_member(room, username)
+    )
+    if not is_authorized or not file_path.is_file():
+        raise HTTPException(status_code=404, detail="Không tìm thấy tệp.")
+    media_type = {
+        ".jpeg": "image/jpeg",
+        ".jpg": "image/jpeg",
+        ".png": "image/png",
+        ".gif": "image/gif",
+        ".webp": "image/webp",
+        ".mp4": "video/mp4",
+        ".webm": "video/webm",
+        ".mp3": "audio/mpeg",
+        ".ogg": "audio/ogg",
+        ".wav": "audio/wav",
+        ".m4a": "audio/mp4",
+    }.get(file_path.suffix.lower(), "application/octet-stream")
+    return FileResponse(
+        file_path,
+        media_type=media_type,
+        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+app.mount("/", StaticFiles(directory=FRONTEND_DIR, html=True), name="frontend")

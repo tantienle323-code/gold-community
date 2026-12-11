@@ -1,0 +1,6164 @@
+const API_BASE = window.CHAT_API_URL || location.origin;
+const WS_BASE = window.CHAT_WS_URL || `${API_BASE.startsWith("https:") ? "wss" : "ws"}://${new URL(API_BASE).host}/ws`;
+const API_URL = `${API_BASE}/api`;
+const TOKEN_KEY = "chat_access_token";
+const REFRESH_TOKEN_KEY = "chat_refresh_token";
+const THEME_KEY = "chat_theme";
+const DEFAULT_AVATAR = "https://via.placeholder.com/44";
+
+function showToast(message, type = "info") {
+    const toast = document.getElementById("app-toast");
+    if (!toast) {
+        window.alert(message);
+        return;
+    }
+
+    toast.textContent = String(message);
+    toast.className = `app-toast ${type} show`;
+    window.clearTimeout(toast.hideTimer);
+    toast.hideTimer = window.setTimeout(() => {
+        toast.classList.remove("show");
+    }, 2600);
+}
+
+if (typeof window !== "undefined" && !window.__chatToastAlertPatched) {
+    window.__chatToastAlertPatched = true;
+    window.alert = (message) => {
+        showToast(message, "error");
+        return undefined;
+    };
+}
+
+let socket = null;
+let currentUsername = "";
+let currentTargetUser = "";
+let currentRoom = "";
+let accessToken = localStorage.getItem(TOKEN_KEY) || "";
+let isRegisterMode = false;
+let users = [];
+let groups = [];
+const GOLD_ROOM_ID = "gold-signals";
+const GOLD_BOT_USERNAME = "goldbot";
+let pinnedRooms = [];
+let unreadCounts = {};
+let chatStateTimer = null;
+let sharedPetRefreshTimer = null;
+let reconnectTimer = null;
+let reconnectAttempts = 0;
+let reconnectingRoom = "";
+let heartbeatTimer = null;
+let refreshToken = localStorage.getItem(REFRESH_TOKEN_KEY) || "";
+let refreshPromise = null;
+const typingUsers = new Map();
+let typingStopTimer = null;
+let lastTypingSentAt = 0;
+let oldestLoadedMessageId = "";
+let hasMoreHistory = false;
+let pendingReply = null;
+let selectedMemoryMessageId = null;
+let perspectiveTopics = [];
+let selectedPerspectiveTopicId = "";
+let perspectiveRefreshTimer = null;
+const onlineUsers = new Set();
+let activeCall = null;
+let pendingCallInvite = null;
+
+const loginScreen = document.getElementById("login-screen");
+const chatScreen = document.getElementById("chat-screen");
+const authForm = document.getElementById("auth-form");
+const usernameInput = document.getElementById("username-input");
+const passwordInput = document.getElementById("password-input");
+const phoneInput = document.getElementById("phone-input");
+const authPhoneField = document.querySelector(".auth-phone-field");
+const confirmPasswordInput = document.getElementById("confirm-password-input");
+const tabLoginBtn = document.getElementById("tab-login-btn");
+const tabRegisterBtn = document.getElementById("tab-register-btn");
+const authSubmitBtn = document.getElementById("auth-submit-btn");
+const authPanelTitle = document.getElementById("auth-panel-title");
+const authPanelDescription = document.getElementById("auth-panel-description");
+const logoutBtn = document.getElementById("logout-btn");
+const appRailAvatar = document.getElementById("app-rail-avatar");
+const appRailAvatarButton = document.getElementById("app-rail-avatar-button");
+const headerName = document.getElementById("header-name");
+const headerAvatar = document.getElementById("header-avatar");
+const headerStatus = document.getElementById("header-status");
+const videoCallButton = document.getElementById("video-call-btn");
+const conversationInfoButton = document.getElementById("conversation-info-btn");
+const conversationInfoModal = document.getElementById("conversation-info-modal");
+const conversationInfoTitle = document.getElementById("conversation-info-title");
+const conversationInfoName = document.getElementById("conversation-info-name");
+const conversationInfoAvatar = document.getElementById("conversation-info-avatar");
+const conversationInfoStatus = document.getElementById("conversation-info-status");
+const conversationInfoCloseButton = document.getElementById("conversation-info-close-btn");
+const sharedImagesList = document.getElementById("shared-images-list");
+const sharedLinksList = document.getElementById("shared-links-list");
+const sharedMembersList = document.getElementById("shared-members-list");
+const sharedMembersTab = document.getElementById("shared-members-tab");
+const callOverlay = document.getElementById("call-overlay");
+const callTitle = document.getElementById("call-title");
+const callStatus = document.getElementById("call-status");
+const callCloseButton = document.getElementById("call-close-btn");
+const callIncoming = document.getElementById("call-incoming");
+const callIncomingText = document.getElementById("call-incoming-text");
+const callAcceptButton = document.getElementById("call-accept-btn");
+const callRejectButton = document.getElementById("call-reject-btn");
+const callVideoGrid = document.getElementById("call-video-grid");
+const callControls = document.getElementById("call-controls");
+const callMicButton = document.getElementById("call-mic-btn");
+const callCameraButton = document.getElementById("call-camera-btn");
+const callScreenButton = document.getElementById("call-screen-btn");
+const callHangupButton = document.getElementById("call-hangup-btn");
+const messagesContainer = document.getElementById("messages-container");
+if (messagesContainer) {
+    messagesContainer.addEventListener("click", (event) => {
+        if (event.target instanceof Element && event.target.closest(".msg-more-button, .msg-actions")) return;
+        messagesContainer.querySelectorAll(".msg-actions:not(.hidden)").forEach((menu) => {
+            menu.classList.add("hidden");
+            menu.parentElement?.querySelector(".msg-more-button")?.setAttribute("aria-expanded", "false");
+        });
+    });
+}
+const messageInput = document.getElementById("message-input");
+const sendBtn = document.getElementById("send-btn");
+const emojiPickerButton = document.getElementById("emoji-picker-btn");
+const emojiPicker = document.getElementById("emoji-picker");
+const openCameraButton = document.getElementById("open-camera-btn");
+const cameraModal = document.getElementById("camera-modal");
+const cameraPreview = document.getElementById("camera-preview");
+const recordedVideoPreview = document.getElementById("recorded-video-preview");
+const cameraCanvas = document.getElementById("camera-canvas");
+const closeCameraButton = document.getElementById("close-camera-btn");
+const capturePhotoButton = document.getElementById("capture-photo-btn");
+const retakePhotoButton = document.getElementById("retake-photo-btn");
+const sendPhotoButton = document.getElementById("send-photo-btn");
+const startVideoRecordingButton = document.getElementById("start-video-recording-btn");
+const stopVideoRecordingButton = document.getElementById("stop-video-recording-btn");
+const sendRecordedVideoButton = document.getElementById("send-recorded-video-btn");
+const cameraRecordingStatus = document.getElementById("camera-recording-status");
+const usersList = document.getElementById("users-list");
+const groupsList = document.getElementById("groups-list");
+const groupModal = document.getElementById("group-modal");
+const groupNameInput = document.getElementById("group-name-input");
+const groupMembersSelect = document.getElementById("group-members-select");
+const createGroupButton = document.getElementById("open-create-group-btn");
+const submitGroupButton = document.getElementById("submit-group-btn");
+const cancelGroupButton = document.getElementById("cancel-group-btn");
+const userSearch = document.querySelector(".tg-search-wrapper input");
+const pinnedChatSection = document.getElementById("pinned-chat-section");
+const pinnedChatsList = document.getElementById("pinned-chats-list");
+const messageSearchOpenButton = document.getElementById("message-search-open-btn");
+const messageSearchModal = document.getElementById("message-search-modal");
+const messageSearchForm = document.getElementById("message-search-form");
+const messageSearchQuery = document.getElementById("message-search-query");
+const messageSearchSender = document.getElementById("message-search-sender");
+const messageSearchFrom = document.getElementById("message-search-from");
+const messageSearchTo = document.getElementById("message-search-to");
+const messageSearchStatus = document.getElementById("message-search-status");
+const messageSearchResults = document.getElementById("message-search-results");
+const replyComposerPreview = document.getElementById("reply-composer-preview");
+const replyComposerSender = document.getElementById("reply-composer-sender");
+const replyComposerText = document.getElementById("reply-composer-text");
+const replyComposerCancel = document.getElementById("reply-composer-cancel");
+const pollOpenButton = document.getElementById("poll-open-btn");
+const pollModal = document.getElementById("poll-modal");
+const pollForm = document.getElementById("poll-form");
+const pollQuestionInput = document.getElementById("poll-question-input");
+const pollOptionsInputs = document.getElementById("poll-options-inputs");
+const pollAddOptionButton = document.getElementById("poll-add-option-btn");
+const pollCancelButton = document.getElementById("poll-cancel-btn");
+const forwardModal = document.getElementById("forward-modal");
+const forwardTargets = document.getElementById("forward-targets");
+const forwardCancelButton = document.getElementById("forward-cancel-btn");
+const mentionPicker = document.getElementById("mention-picker");
+let forwardingMessage = null;
+const adminLink = document.getElementById("admin-link");
+const chatLayout = document.getElementById("chat-screen");
+const profileModal = document.getElementById("profile-modal");
+const profileUsername = document.getElementById("profile-username");
+const profileAvatarInput = document.getElementById("profile-avatar-input");
+const profileAvatarFile = document.getElementById("profile-avatar-file");
+const profileAvatarPreview = document.getElementById("profile-avatar-preview");
+const profileAvatarFileName = document.getElementById("profile-avatar-file-name");
+const profileBioInput = document.getElementById("profile-bio-input");
+const profilePhoneInput = document.getElementById("profile-phone-input");
+const contactsModal = document.getElementById("contacts-modal");
+const friendSearchForm = document.getElementById("friend-search-form");
+const friendPhoneSearch = document.getElementById("friend-phone-search");
+const friendSearchStatus = document.getElementById("friend-search-status");
+const friendSearchResult = document.getElementById("friend-search-result");
+const friendRequestsList = document.getElementById("friend-requests-list");
+const friendsList = document.getElementById("friends-list");
+const contactsDirectoryTab = document.getElementById("contacts-directory-tab");
+const contactsSearchTab = document.getElementById("contacts-search-tab");
+const friendsDirectoryView = document.getElementById("friends-directory-view");
+const friendsSearchView = document.getElementById("friends-search-view");
+const worldOpenButton = document.getElementById("world-open-btn");
+const worldModal = document.getElementById("world-modal");
+const perspectiveOpenButton = document.getElementById("perspective-open-btn");
+const perspectiveModal = document.getElementById("perspective-modal");
+const perspectiveTopicList = document.getElementById("perspective-topic-list");
+const perspectiveTopicDetail = document.getElementById("perspective-topic-detail");
+const perspectiveCreateForm = document.getElementById("perspective-create-form");
+const perspectiveFeedback = document.getElementById("perspective-feedback");
+const perspectiveTopicTitle = document.getElementById("perspective-topic-title");
+const perspectiveTopicSituation = document.getElementById("perspective-topic-situation");
+const perspectiveTopicThought = document.getElementById("perspective-topic-thought");
+const worldMemoryForm = document.getElementById("world-memory-form");
+const worldMemoryTitle = document.getElementById("world-memory-title");
+const worldMemoryNote = document.getElementById("world-memory-note");
+const worldMemories = document.getElementById("world-memories");
+const worldFeedback = document.getElementById("world-feedback");
+const worldSourcePreview = document.getElementById("world-source-preview");
+const worldSourceText = document.getElementById("world-source-text");
+const sharedPetCard = document.getElementById("shared-pet-card");
+const sharedPetCreateForm = document.getElementById("shared-pet-create-form");
+const sharedPetName = document.getElementById("shared-pet-name");
+const sharedPetSpecies = document.getElementById("shared-pet-species");
+const musicModal = document.getElementById("music-modal");
+const musicPlaylistElement = document.getElementById("music-playlist");
+const musicLinkForm = document.getElementById("music-link-form");
+const musicLibrarySelect = document.getElementById("music-playlist-select");
+const musicCreatePlaylistForm = document.getElementById("music-create-playlist-form");
+const musicNewPlaylistName = document.getElementById("music-new-playlist-name");
+const musicProgressRange = document.getElementById("music-progress-range");
+const musicCurrentTime = document.getElementById("music-time-current");
+const musicDuration = document.getElementById("music-time-duration");
+const musicToggleButton = document.getElementById("music-toggle-btn");
+const musicShuffleButton = document.getElementById("music-shuffle-btn");
+const musicRepeatButton = document.getElementById("music-repeat-btn");
+const musicMiniPlayer = document.getElementById("music-mini-player");
+const musicMiniScreen = document.getElementById("music-mini-screen");
+const musicMiniTitle = document.getElementById("music-mini-title");
+const musicMiniStatus = document.getElementById("music-mini-status");
+const musicMiniProgress = document.getElementById("music-mini-progress");
+const musicMiniToggleButton = document.getElementById("music-mini-toggle-btn");
+const musicMiniPreviousButton = document.getElementById("music-mini-previous-btn");
+const musicMiniNextButton = document.getElementById("music-mini-next-btn");
+const musicMiniExpandButton = document.getElementById("music-mini-expand-btn");
+const musicMiniCloseButton = document.getElementById("music-mini-close-btn");
+const musicMinimizeButton = document.getElementById("music-minimize-btn");
+const musicSearchForm = document.getElementById("music-search-form");
+const musicSearchInput = document.getElementById("music-search-input");
+const musicSearchSubmit = document.getElementById("music-search-submit");
+const musicSearchStatus = document.getElementById("music-search-status");
+const musicSearchResults = document.getElementById("music-search-results");
+const musicLinkInput = document.getElementById("music-link-input");
+const musicLinkName = document.getElementById("music-link-name");
+const musicTrackName = document.getElementById("music-track-name");
+const musicPlaybackStatus = document.getElementById("music-playback-status");
+const musicPreviousButton = document.getElementById("music-previous-btn");
+const musicStopButton = document.getElementById("music-stop-btn");
+const musicNextButton = document.getElementById("music-next-btn");
+const musicYouTubeFrame = document.getElementById("music-youtube-frame");
+const musicEmbedEmpty = document.getElementById("music-embed-empty");
+const musicOpenSource = document.getElementById("music-open-source");
+const musicFeedback = document.getElementById("music-feedback");
+const musicTrackCount = document.getElementById("music-track-count");
+const musicShareButton = document.getElementById("music-share-btn");
+const musicLeaveShareButton = document.getElementById("music-leave-share-btn");
+const musicShareStatus = document.getElementById("music-share-status");
+const musicInviteBanner = document.getElementById("music-invite-banner");
+const musicInviteDescription = document.getElementById("music-invite-description");
+const musicInviteAcceptButton = document.getElementById("music-invite-accept");
+const musicInviteDeclineButton = document.getElementById("music-invite-decline");
+const sharedTheaterPanel = document.getElementById("shared-theater-panel");
+const sharedTheaterScreen = document.getElementById("shared-theater-screen");
+const sharedTheaterTitle = document.getElementById("shared-theater-title");
+const sharedTheaterParticipants = document.getElementById("shared-theater-participants");
+const sharedTheaterPlayPauseButton = document.getElementById("shared-theater-play-pause-btn");
+const sharedTheaterStopButton = document.getElementById("shared-theater-stop-btn");
+const sharedTheaterCollapseButton = document.getElementById("shared-theater-collapse-btn");
+const sharedTheaterLeaveButton = document.getElementById("shared-theater-leave-btn");
+const musicEmbedWrap = musicYouTubeFrame?.parentElement;
+let musicPlaylist = [];
+let musicLibrary = [];
+let activeMusicPlaylistId = "default";
+let musicFavorites = [];
+let musicHistory = [];
+let musicLibraryView = "playlist";
+let currentMusicIndex = -1;
+let currentMusicTrack = null;
+let musicShuffle = false;
+let musicRepeatMode = "off";
+let musicSharedParticipants = new Set();
+let draggedMusicIndex = -1;
+let musicMiniVisible = false;
+let musicSeeking = false;
+let youtubePlayer = null;
+let youtubePlayerReady = false;
+let youtubePlayerPromise = null;
+let youtubeApiPromise = null;
+let youtubePlayerInstanceGeneration = 0;
+let youtubeBufferingTimeoutId = null;
+const YOUTUBE_PLAYER_TIMEOUT_MS = 15000;
+let musicPlaybackError = "";
+let musicSyncActive = false;
+let musicSyncRoom = "";
+let musicSyncLeader = "";
+let pendingMusicInvite = null;
+let outgoingMusicInvite = false;
+let lastObservedMusicTime = null;
+let lastMusicHeartbeatAt = 0;
+let pendingMusicPlaybackCommand = null;
+let musicLoadGeneration = 0;
+let remoteMusicStateGeneration = 0;
+
+function formatApiError(detail) {
+    if (typeof detail === "string") return detail;
+    if (Array.isArray(detail)) {
+        const messages = detail.map((item) => {
+            if (typeof item === "string") return item;
+            if (!item || typeof item !== "object") return "";
+            const field = Array.isArray(item.loc) ? item.loc.at(-1) : "";
+            if (field === "username" && item.type === "string_too_short") {
+                return "Tên tài khoản phải có ít nhất 3 ký tự.";
+            }
+            if (field === "username" && item.type === "string_too_long") {
+                return "Tên tài khoản không được dài quá 30 ký tự.";
+            }
+            if (field === "password" && item.type === "string_too_short") {
+                return "Mật khẩu phải có ít nhất 8 ký tự.";
+            }
+            return String(item.msg || "Dữ liệu nhập chưa hợp lệ.").replace(/^Value error,\s*/, "");
+        }).filter(Boolean);
+        return [...new Set(messages)].join("\n");
+    }
+    return "Yêu cầu không thành công.";
+}
+
+async function refreshAccessToken() {
+    if (!refreshToken) return false;
+    if (!refreshPromise) {
+        refreshPromise = (async () => {
+            try {
+                const response = await fetch(`${API_URL}/auth/refresh`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ refresh_token: refreshToken }),
+                });
+                if (!response.ok) return false;
+                const data = await response.json().catch(() => ({}));
+                if (!data.access_token) return false;
+                accessToken = data.access_token;
+                localStorage.setItem(TOKEN_KEY, accessToken);
+                if (data.refresh_token) {
+                    refreshToken = data.refresh_token;
+                    localStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
+                }
+                return true;
+            } catch {
+                return false;
+            } finally {
+                refreshPromise = null;
+            }
+        })();
+    }
+    return refreshPromise;
+}
+
+async function apiFetch(path, options = {}) {
+    const headers = new Headers(options.headers || {});
+    if (accessToken) headers.set("Authorization", `Bearer ${accessToken}`);
+    if (options.body && !(options.body instanceof FormData) && !headers.has("Content-Type")) {
+        headers.set("Content-Type", "application/json");
+    }
+
+    const response = await fetch(`${API_URL}${path}`, { ...options, headers });
+    const data = await response.json().catch(() => ({}));
+    if (response.status === 401 && accessToken && !options.__retriedAfterRefresh) {
+        // Access token hết hạn: thử làm mới bằng refresh token trước khi đăng xuất.
+        if (await refreshAccessToken()) {
+            return apiFetch(path, { ...options, __retriedAfterRefresh: true });
+        }
+        signOut(false);
+    }
+    if (!response.ok) throw new Error(formatApiError(data.detail));
+    return data;
+}
+
+async function loadProtectedMedia(element, url, fallbackUrl = "") {
+    try {
+        const response = await fetch(`${API_BASE}${url}`, {
+            headers: { Authorization: `Bearer ${accessToken}` },
+        });
+        if (response.status === 401 && accessToken) signOut(false);
+        if (!response.ok) throw new Error(`Tải tệp thất bại (${response.status}).`);
+        const objectUrl = URL.createObjectURL(await response.blob());
+        const revokeObjectUrl = () => URL.revokeObjectURL(objectUrl);
+        element.addEventListener(element instanceof HTMLVideoElement ? "loadedmetadata" : "load", revokeObjectUrl, { once: true });
+        element.addEventListener("error", revokeObjectUrl, { once: true });
+        if (!element.isConnected) {
+            revokeObjectUrl();
+            return;
+        }
+        element.src = objectUrl;
+    } catch (error) {
+        console.error("Không thể tải tệp trong cuộc trò chuyện:", error);
+        if (element instanceof HTMLImageElement) {
+            if (fallbackUrl) element.src = fallbackUrl;
+            else element.alt = "Không thể tải ảnh đính kèm.";
+        }
+    }
+}
+
+function setAvatarImage(element, value) {
+    if (!element) return;
+    const source = safeAvatarUrl(value || DEFAULT_AVATAR);
+    if (source.startsWith("/uploads/")) {
+        loadProtectedMedia(element, source, DEFAULT_AVATAR);
+    } else {
+        element.src = source;
+    }
+}
+
+function setAuthenticated(username, token, isAdmin, newRefreshToken = "") {
+    currentUsername = username;
+    accessToken = token;
+    localStorage.setItem(TOKEN_KEY, token);
+    if (newRefreshToken) {
+        refreshToken = newRefreshToken;
+        localStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
+    }
+    apiFetch(`/profile/${encodeURIComponent(username)}`)
+        .then((profile) => setAvatarImage(appRailAvatar, profile.avatar_url))
+        .catch((error) => console.error("Không thể tải ảnh đại diện:", error));
+    loadYouTubePlaylist(username);
+    if (adminLink) adminLink.classList.toggle("hidden", !isAdmin);
+    loginScreen.classList.add("hidden");
+    chatScreen.classList.remove("hidden");
+    loadUsersList();
+    loadGroupsList();
+    loadChatState();
+    if (chatStateTimer) clearInterval(chatStateTimer);
+    chatStateTimer = setInterval(loadChatState, 15000);
+    startGoldTicker();
+}
+
+function showLogin() {
+    chatScreen.classList.add("hidden");
+    loginScreen.classList.remove("hidden");
+}
+
+function signOut(reload = true) {
+    closeCamera();
+    finishVideoCall();
+    resetMusicSyncSession(true);
+    if (musicYouTubeFrame) {
+        musicYouTubeFrame.classList.add("hidden");
+    }
+    setSharedTheaterVisible(false);
+    if (youtubePlayerReady && youtubePlayer) youtubePlayer.stopVideo();
+    if (musicEmbedEmpty) musicEmbedEmpty.classList.remove("hidden");
+    if (musicOpenSource) musicOpenSource.classList.add("hidden");
+    if (musicModal) musicModal.classList.add("hidden");
+    stopSharedPetRefresh();
+    if (perspectiveModal) perspectiveModal.classList.add("hidden");
+    if (perspectiveRefreshTimer) clearInterval(perspectiveRefreshTimer);
+    perspectiveRefreshTimer = null;
+    if (chatStateTimer) clearInterval(chatStateTimer);
+    chatStateTimer = null;
+    stopGoldTicker();
+    closeGoldDashboard();
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+    reconnectingRoom = "";
+    perspectiveTopics = [];
+    selectedPerspectiveTopicId = "";
+    pinnedRooms = [];
+    unreadCounts = {};
+    musicPlaylist = [];
+    musicLibrary = [];
+    musicFavorites = [];
+    musicHistory = [];
+    currentMusicIndex = -1;
+    currentMusicTrack = null;
+    musicSharedParticipants.clear();
+    musicMiniVisible = false;
+    musicMiniPlayer?.classList.add("hidden");
+    renderMusicPlaylist();
+    updateMusicShareControls();
+    if (musicTrackName) musicTrackName.textContent = "Chưa chọn bài hát";
+    if (musicPlaybackStatus) musicPlaybackStatus.textContent = "Dán link YouTube để bắt đầu.";
+    accessToken = "";
+    currentUsername = "";
+    currentTargetUser = "";
+    currentRoom = "";
+    groups = [];
+    setAvatarImage(appRailAvatar, DEFAULT_AVATAR);
+    if (worldOpenButton) worldOpenButton.disabled = true;
+    if (perspectiveOpenButton) perspectiveOpenButton.disabled = true;
+    if (groupsList) groupsList.replaceChildren();
+    localStorage.removeItem(TOKEN_KEY);
+    refreshToken = "";
+    localStorage.removeItem(REFRESH_TOKEN_KEY);
+    stopHeartbeat();
+    typingUsers.clear();
+    renderTypingIndicator();
+    if (socket) {
+        const oldSocket = socket;
+        socket = null;
+        oldSocket.close();
+    }
+    if (reload) location.reload();
+    else showLogin();
+}
+
+if (tabLoginBtn) {
+    tabLoginBtn.addEventListener("click", () => {
+        isRegisterMode = false;
+        tabLoginBtn.classList.add("active");
+        tabLoginBtn.setAttribute("aria-pressed", "true");
+        if (tabRegisterBtn) tabRegisterBtn.classList.remove("active");
+        if (tabRegisterBtn) tabRegisterBtn.setAttribute("aria-pressed", "false");
+        if (confirmPasswordInput) {
+            confirmPasswordInput.classList.add("hidden");
+            confirmPasswordInput.required = false;
+        }
+        if (authPhoneField) authPhoneField.classList.add("hidden");
+        if (phoneInput) phoneInput.required = false;
+        if (passwordInput) passwordInput.autocomplete = "current-password";
+        if (authSubmitBtn) authSubmitBtn.innerText = "ĐĂNG NHẬP";
+        if (authPanelTitle) authPanelTitle.textContent = "Chào mừng trở lại";
+        if (authPanelDescription) authPanelDescription.textContent = "Đăng nhập để tiếp tục cuộc trò chuyện.";
+    });
+}
+
+if (tabRegisterBtn) {
+    tabRegisterBtn.addEventListener("click", () => {
+        isRegisterMode = true;
+        tabRegisterBtn.classList.add("active");
+        tabRegisterBtn.setAttribute("aria-pressed", "true");
+        if (tabLoginBtn) tabLoginBtn.classList.remove("active");
+        if (tabLoginBtn) tabLoginBtn.setAttribute("aria-pressed", "false");
+        if (confirmPasswordInput) {
+            confirmPasswordInput.classList.remove("hidden");
+            confirmPasswordInput.required = true;
+        }
+        if (authPhoneField) authPhoneField.classList.remove("hidden");
+        if (phoneInput) phoneInput.required = true;
+        if (passwordInput) passwordInput.autocomplete = "new-password";
+        if (authSubmitBtn) authSubmitBtn.innerText = "ĐĂNG KÝ";
+        if (authPanelTitle) authPanelTitle.textContent = "Tạo tài khoản";
+        if (authPanelDescription) authPanelDescription.textContent = "Tạo tài khoản để bắt đầu kết nối.";
+    });
+}
+
+if (authForm) {
+    authForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const username = usernameInput.value.trim();
+        const password = passwordInput.value;
+        const phone = phoneInput?.value.trim() || "";
+
+        try {
+            if (isRegisterMode) {
+                if (password !== confirmPasswordInput.value) {
+                    alert("Mật khẩu xác nhận không khớp.");
+                    return;
+                }
+                await apiFetch("/register", {
+                    method: "POST",
+                    body: JSON.stringify({ username, password, phone }),
+                });
+                alert("Đăng ký thành công. Hãy đăng nhập để tiếp tục.");
+                if (tabLoginBtn) tabLoginBtn.click();
+                passwordInput.value = "";
+                confirmPasswordInput.value = "";
+                if (phoneInput) phoneInput.value = "";
+                return;
+            }
+
+            const result = await apiFetch("/login", {
+                method: "POST",
+                body: JSON.stringify({ username, password }),
+            });
+            setAuthenticated(result.username, result.access_token, result.is_admin, result.refresh_token);
+            passwordInput.value = "";
+        } catch (error) {
+            alert(error.message || "Không thể kết nối Backend.");
+        }
+    });
+}
+
+function getPrivateRoomId(usernameA, usernameB) {
+    const [first, second] = [usernameA, usernameB].sort();
+    return `chat_${first}_${second}`;
+}
+
+function safeAvatarUrl(value) {
+    if (/^\/uploads\/[a-f0-9]{32}\.(?:jpe?g|png|gif|webp)$/i.test(value || "")) {
+        return value;
+    }
+    try {
+        const url = new URL(value);
+        return ["http:", "https:"].includes(url.protocol) ? url.href : DEFAULT_AVATAR;
+    } catch {
+        return DEFAULT_AVATAR;
+    }
+}
+
+function renderUsersList() {
+    if (!usersList) return;
+    const filter = userSearch ? userSearch.value.trim().toLocaleLowerCase() : "";
+    usersList.replaceChildren();
+    for (const user of users.filter((item) =>
+        item.username !== currentUsername && item.username.toLocaleLowerCase().includes(filter)
+    )) {
+        const item = document.createElement("li");
+        item.className = `tg-chat-item${currentTargetUser === user.username ? " active" : ""}`;
+        item.addEventListener("click", () => switchPrivateChat(user.username, user.avatar));
+
+        const avatar = document.createElement("img");
+        setAvatarImage(avatar, user.avatar);
+        avatar.alt = "";
+        avatar.className = "tg-avatar";
+        avatar.onerror = () => { avatar.src = DEFAULT_AVATAR; };
+
+        const info = document.createElement("div");
+        info.className = "info";
+        const name = document.createElement("h4");
+        name.textContent = user.username;
+        const bio = document.createElement("p");
+        bio.textContent = user.bio || "Nhấn để trò chuyện";
+        info.append(name, bio);
+        item.append(avatar, info);
+        appendUnreadBadge(item, getPrivateRoomId(currentUsername, user.username));
+        item.append(createPinButton(getPrivateRoomId(currentUsername, user.username)));
+        usersList.append(item);
+    }
+    renderPinnedChats();
+}
+
+function createGoldRoomItem() {
+    const item = document.createElement("li");
+    item.className = `tg-chat-item gold-room-item${currentRoom === GOLD_ROOM_ID ? " active" : ""}`;
+    item.addEventListener("click", () => switchGoldRoom());
+    const avatar = document.createElement("span");
+    avatar.className = "tg-group-avatar gold-room-avatar";
+    avatar.setAttribute("aria-hidden", "true");
+    avatar.textContent = "📈";
+    const info = document.createElement("div");
+    info.className = "info";
+    const name = document.createElement("h4");
+    name.textContent = "Tín hiệu giá vàng";
+    const detail = document.createElement("p");
+    detail.textContent = "Bot Giá Vàng · cập nhật tự động";
+    info.append(name, detail);
+    item.append(avatar, info);
+    appendUnreadBadge(item, GOLD_ROOM_ID);
+    item.append(createPinButton(GOLD_ROOM_ID));
+    return item;
+}
+
+function renderGroupsList() {
+    if (!groupsList) return;
+    groupsList.replaceChildren();
+    const filter = userSearch ? userSearch.value.trim().toLocaleLowerCase() : "";
+    const visibleGroups = groups.filter((group) => group.name.toLocaleLowerCase().includes(filter));
+    // Phòng tín hiệu giá vàng là phòng công khai, luôn hiện cho mọi tài khoản.
+    const showGoldRoom = "tín hiệu giá vàng".includes(filter);
+    if (showGoldRoom) groupsList.append(createGoldRoomItem());
+    if (!visibleGroups.length) {
+        if (!showGoldRoom) {
+            const empty = document.createElement("li");
+            empty.className = "tg-empty-notice";
+            empty.textContent = "Chưa tham gia nhóm nào";
+            groupsList.append(empty);
+        }
+        renderPinnedChats();
+        return;
+    }
+    for (const group of visibleGroups) {
+        const item = document.createElement("li");
+        item.className = `tg-chat-item${currentRoom === group.id ? " active" : ""}`;
+        item.addEventListener("click", () => switchGroupChat(group));
+        const avatar = document.createElement("span");
+        avatar.className = "tg-group-avatar";
+        avatar.setAttribute("aria-hidden", "true");
+        avatar.textContent = "👥";
+        const info = document.createElement("div");
+        info.className = "info";
+        const name = document.createElement("h4");
+        name.textContent = group.name;
+        const detail = document.createElement("p");
+        detail.textContent = `${group.members.length} thành viên`;
+        info.append(name, detail);
+        item.append(avatar, info);
+        appendUnreadBadge(item, group.id);
+        item.append(createPinButton(group.id));
+        groupsList.append(item);
+    }
+    renderPinnedChats();
+}
+
+function getConversationDetails(room) {
+    if (room === GOLD_ROOM_ID) return { room, label: "Tín hiệu giá vàng", gold: true };
+    const group = groups.find((item) => item.id === room);
+    if (group) return { room, label: group.name, group };
+    const user = users.find((item) => getPrivateRoomId(currentUsername, item.username) === room);
+    return user ? { room, label: user.username, user } : null;
+}
+
+function appendUnreadBadge(item, room) {
+    const count = unreadCounts[room] || 0;
+    if (!count) return;
+    const badge = document.createElement("span");
+    badge.className = "chat-unread-badge";
+    badge.textContent = count > 99 ? "99+" : String(count);
+    badge.setAttribute("aria-label", `${count} tin chưa đọc`);
+    item.append(badge);
+}
+
+function createPinButton(room) {
+    const pinned = pinnedRooms.includes(room);
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = `chat-pin-button${pinned ? " pinned" : ""}`;
+    button.textContent = pinned ? "★" : "☆";
+    button.title = pinned ? "Bỏ ghim cuộc trò chuyện" : "Ghim cuộc trò chuyện";
+    button.setAttribute("aria-label", button.title);
+    button.addEventListener("click", async (event) => {
+        event.stopPropagation();
+        try {
+            await apiFetch("/chat-state/pinned", {
+                method: "PUT",
+                body: JSON.stringify({ room, pinned: !pinned }),
+            });
+            await loadChatState();
+        } catch (error) {
+            alert(error.message || "Không thể cập nhật ghim.");
+        }
+    });
+    return button;
+}
+
+function renderPinnedChats() {
+    if (!pinnedChatSection || !pinnedChatsList) return;
+    const conversations = pinnedRooms.map(getConversationDetails).filter(Boolean);
+    pinnedChatsList.replaceChildren();
+    pinnedChatSection.classList.toggle("hidden", !conversations.length);
+    for (const conversation of conversations) {
+        const item = document.createElement("li");
+        item.className = `tg-chat-item${currentRoom === conversation.room ? " active" : ""}`;
+        item.addEventListener("click", () => {
+            if (conversation.gold) switchGoldRoom();
+            else if (conversation.group) switchGroupChat(conversation.group);
+            else switchPrivateChat(conversation.user.username, conversation.user.avatar);
+        });
+        const avatar = document.createElement("span");
+        avatar.className = conversation.group || conversation.gold ? "tg-group-avatar" : "tg-avatar tg-pinned-avatar";
+        avatar.textContent = conversation.gold ? "📈" : conversation.group ? "👥" : "✉";
+        const info = document.createElement("div");
+        info.className = "info";
+        const name = document.createElement("h4");
+        name.textContent = conversation.label;
+        const detail = document.createElement("p");
+        detail.textContent = conversation.gold
+            ? "Bot Giá Vàng · cập nhật tự động"
+            : conversation.group ? `${conversation.group.members.length} thành viên` : "Trò chuyện riêng";
+        info.append(name, detail);
+        item.append(avatar, info);
+        appendUnreadBadge(item, conversation.room);
+        item.append(createPinButton(conversation.room));
+        pinnedChatsList.append(item);
+    }
+}
+
+async function loadChatState() {
+    if (!currentUsername || !accessToken) return;
+    try {
+        const state = await apiFetch("/chat-state");
+        pinnedRooms = state.pinned_rooms || [];
+        unreadCounts = state.unread_counts || {};
+        renderGroupsList();
+        renderUsersList();
+        document.title = state.total_unread
+            ? `(${state.total_unread}) Chat Realtime`
+            : "Ứng dụng chat";
+    } catch (error) {
+        console.error("Không thể tải trạng thái cuộc trò chuyện:", error);
+    }
+}
+
+function renderGroupMemberOptions() {
+    if (!groupMembersSelect) return;
+    groupMembersSelect.replaceChildren();
+    for (const user of users) {
+        const label = document.createElement("label");
+        label.className = "group-member-option";
+        const checkbox = document.createElement("input");
+        checkbox.type = "checkbox";
+        checkbox.value = user.username;
+        const username = document.createElement("span");
+        username.textContent = user.username;
+        label.append(checkbox, username);
+        groupMembersSelect.append(label);
+    }
+}
+
+async function loadUsersList() {
+    try {
+        const usernames = await apiFetch("/users");
+        const profiles = await Promise.all(usernames
+            .filter((username) => username !== currentUsername)
+            .map(async (username) => {
+                const profile = await apiFetch(`/profile/${encodeURIComponent(username)}`);
+                return {
+                    username,
+                    bio: profile.bio || "",
+                    avatar: safeAvatarUrl(profile.avatar_url || DEFAULT_AVATAR),
+                };
+            }));
+        users = profiles;
+        renderUsersList();
+        renderGroupMemberOptions();
+    } catch (error) {
+        console.error("Không thể tải danh sách người dùng:", error);
+        alert(error.message || "Không thể tải danh sách người dùng.");
+    }
+}
+
+async function loadGroupsList() {
+    const username = currentUsername;
+    try {
+        const loadedGroups = await apiFetch("/groups");
+        if (currentUsername !== username) return;
+        groups = loadedGroups;
+        renderGroupsList();
+    } catch (error) {
+        console.error("Không thể tải danh sách nhóm:", error);
+        alert(error.message || "Không thể tải danh sách nhóm.");
+    }
+}
+
+async function switchGroupChat(group) {
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+    reconnectingRoom = "";
+    reconnectAttempts = 0;
+    clearPendingReply();
+    finishVideoCall();
+    resetMusicSyncSession(true);
+    pendingMusicInvite = null;
+    if (musicInviteBanner) musicInviteBanner.classList.add("hidden");
+    currentTargetUser = "";
+    currentRoom = group.id;
+    updateVideoCallButton();
+    if (conversationInfoButton) conversationInfoButton.disabled = false;
+    if (worldOpenButton) worldOpenButton.disabled = true;
+    if (perspectiveOpenButton) perspectiveOpenButton.disabled = false;
+    if (perspectiveModal) perspectiveModal.classList.add("hidden");
+    if (perspectiveRefreshTimer) clearInterval(perspectiveRefreshTimer);
+    perspectiveRefreshTimer = null;
+    perspectiveTopics = [];
+    selectedPerspectiveTopicId = "";
+    if (worldModal) worldModal.classList.add("hidden");
+    stopSharedPetRefresh();
+    clearMemorySource();
+    if (socket) {
+        const oldSocket = socket;
+        socket = null;
+        oldSocket.close();
+    }
+    if (headerName) headerName.textContent = group.name;
+    setAvatarImage(headerAvatar, DEFAULT_AVATAR);
+    if (headerStatus) {
+        headerStatus.textContent = `${group.members.length} thành viên`;
+        headerStatus.classList.remove("is-online");
+    }
+    setAvatarImage(conversationInfoAvatar, DEFAULT_AVATAR);
+    updateMusicShareControls();
+    if (chatLayout) chatLayout.classList.add("mobile-chat-open");
+    renderUsersList();
+    renderGroupsList();
+    void openConversationInfo(false);
+    try {
+        const room = group.id;
+        messagesContainer.replaceChildren();
+        const history = await apiFetch(`/groups/${encodeURIComponent(room)}/messages`);
+        if (currentRoom !== room) return;
+        if (!history.length) {
+            showEmptyConversation(
+                "Nhóm đang chờ tin nhắn",
+                "Gửi lời chào đầu tiên để mọi người cùng tham gia cuộc trò chuyện.",
+                "👥",
+            );
+        } else {
+            for (const message of history) renderMessage(message);
+        }
+        scrollToBottom();
+        await markChatRead(room);
+        connectWebSocket(room, currentUsername);
+    } catch (error) {
+        alert(error.message || "Không thể mở nhóm chat.");
+    }
+}
+
+async function switchGoldRoom() {
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+    reconnectingRoom = "";
+    reconnectAttempts = 0;
+    clearPendingReply();
+    finishVideoCall();
+    resetMusicSyncSession(true);
+    pendingMusicInvite = null;
+    if (musicInviteBanner) musicInviteBanner.classList.add("hidden");
+    currentTargetUser = "";
+    currentRoom = GOLD_ROOM_ID;
+    updateVideoCallButton();
+    if (conversationInfoButton) conversationInfoButton.disabled = false;
+    if (worldOpenButton) worldOpenButton.disabled = true;
+    if (perspectiveOpenButton) perspectiveOpenButton.disabled = true;
+    if (perspectiveModal) perspectiveModal.classList.add("hidden");
+    if (perspectiveRefreshTimer) clearInterval(perspectiveRefreshTimer);
+    perspectiveRefreshTimer = null;
+    perspectiveTopics = [];
+    selectedPerspectiveTopicId = "";
+    if (worldModal) worldModal.classList.add("hidden");
+    stopSharedPetRefresh();
+    clearMemorySource();
+    if (socket) {
+        const oldSocket = socket;
+        socket = null;
+        oldSocket.close();
+    }
+    if (headerName) headerName.textContent = "Tín hiệu giá vàng";
+    setAvatarImage(headerAvatar, DEFAULT_AVATAR);
+    if (headerStatus) {
+        headerStatus.textContent = "Bot Giá Vàng · cập nhật tự động";
+        headerStatus.classList.remove("is-online");
+    }
+    setAvatarImage(conversationInfoAvatar, DEFAULT_AVATAR);
+    updateMusicShareControls();
+    if (chatLayout) chatLayout.classList.add("mobile-chat-open");
+    renderUsersList();
+    renderGroupsList();
+    void openConversationInfo(false);
+    try {
+        await loadHistory(GOLD_ROOM_ID);
+        if (currentRoom !== GOLD_ROOM_ID) return;
+        await markChatRead(GOLD_ROOM_ID);
+        connectWebSocket(GOLD_ROOM_ID, currentUsername);
+    } catch (error) {
+        alert(error.message || "Không thể mở phòng tín hiệu giá vàng.");
+    }
+}
+
+if (createGroupButton) {
+    createGroupButton.addEventListener("click", () => {
+        if (groupNameInput) groupNameInput.value = "";
+        if (groupMembersSelect) {
+            groupMembersSelect.querySelectorAll("input[type=checkbox]").forEach((checkbox) => {
+                checkbox.checked = false;
+            });
+        }
+        if (groupModal) groupModal.classList.remove("hidden");
+    });
+}
+
+if (cancelGroupButton) {
+    cancelGroupButton.addEventListener("click", () => {
+        if (groupModal) groupModal.classList.add("hidden");
+    });
+}
+
+if (groupModal) {
+    groupModal.addEventListener("click", (event) => {
+        if (event.target === groupModal) groupModal.classList.add("hidden");
+    });
+}
+
+if (submitGroupButton) {
+    submitGroupButton.addEventListener("click", async () => {
+        const name = groupNameInput.value.trim();
+        const selectedMembers = [...groupMembersSelect.querySelectorAll("input:checked")]
+            .map((checkbox) => checkbox.value);
+        if (!name) return alert("Vui lòng nhập tên nhóm.");
+        if (!selectedMembers.length) return alert("Hãy chọn ít nhất một thành viên khác.");
+        if (selectedMembers.length > 49) return alert("Mỗi nhóm có thể mời tối đa 49 thành viên khác.");
+        submitGroupButton.disabled = true;
+        try {
+            const group = await apiFetch("/groups", {
+                method: "POST",
+                body: JSON.stringify({ name, members: selectedMembers }),
+            });
+            if (groupModal) groupModal.classList.add("hidden");
+            await loadGroupsList();
+            await switchGroupChat({
+                ...group,
+                members: group.members || [...selectedMembers, currentUsername],
+            });
+        } catch (error) {
+            alert(error.message || "Không thể tạo nhóm.");
+        } finally {
+            submitGroupButton.disabled = false;
+        }
+    });
+}
+
+function setPresence(username, isOnline) {
+    if (isOnline) onlineUsers.add(username);
+    else onlineUsers.delete(username);
+    if (username === currentTargetUser && headerStatus) {
+        headerStatus.textContent = isOnline ? "trực tuyến" : "ngoại tuyến";
+        headerStatus.classList.toggle("is-online", isOnline);
+    }
+}
+
+function updateVideoCallButton() {
+    if (videoCallButton) {
+        videoCallButton.disabled =
+            !currentRoom || socket?.readyState !== WebSocket.OPEN ||
+            Boolean(activeCall) || Boolean(pendingCallInvite);
+        const quickCallButton = document.getElementById("conversation-quick-call");
+        if (quickCallButton) quickCallButton.disabled = videoCallButton.disabled;
+    }
+}
+
+function sendCallSignal(action, callId, details = {}) {
+    if (socket?.readyState !== WebSocket.OPEN || !currentRoom || !callId) return false;
+    socket.send(JSON.stringify({
+        type: "call_signal",
+        action,
+        call_id: callId,
+        ...details,
+    }));
+    return true;
+}
+
+function setCallStatus(message) {
+    if (callStatus) callStatus.textContent = message;
+}
+
+function createCallVideoTile(username, local = false) {
+    const tile = document.createElement("div");
+    tile.className = `call-video-tile${local ? " local" : ""}`;
+    const video = document.createElement("video");
+    video.autoplay = true;
+    video.playsInline = true;
+    video.muted = local;
+    video.controls = !local;
+    const label = document.createElement("span");
+    label.textContent = local ? `${username} (bạn)` : username;
+    tile.append(video, label);
+    callVideoGrid?.append(tile);
+    return { tile, video, label };
+}
+
+function setCallLocalStream(stream, isScreenShare = false) {
+    if (!activeCall) return;
+    let localTile = activeCall.localTile;
+    if (!localTile) {
+        localTile = createCallVideoTile(currentUsername, true);
+        activeCall.localTile = localTile;
+    }
+    localTile.video.srcObject = stream;
+    localTile.tile.classList.toggle("screen-share", isScreenShare);
+    localTile.video.play().catch(() => {});
+}
+
+function renderCallStatus() {
+    if (!activeCall) return;
+    const others = [...activeCall.participants].filter((name) => name !== currentUsername);
+    setCallStatus(others.length ? `Đang gọi cùng ${others.join(", ")}` : "Đang chờ người khác tham gia...");
+}
+
+function closeCallPeer(username) {
+    const peer = activeCall?.peers.get(username);
+    if (peer) {
+        peer.pc.onicecandidate = null;
+        peer.pc.ontrack = null;
+        peer.pc.onconnectionstatechange = null;
+        peer.pc.close();
+        peer.tile.remove();
+        activeCall.peers.delete(username);
+    }
+    activeCall.participants.delete(username);
+    renderCallStatus();
+}
+
+function createCallPeer(username) {
+    if (!activeCall) throw new Error("Cuộc gọi đã kết thúc.");
+    const existing = activeCall.peers.get(username);
+    if (existing) return existing;
+
+    const pc = new RTCPeerConnection({
+        iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
+    });
+    const videoStream = activeCall.screenStream || activeCall.localStream;
+    for (const track of videoStream.getVideoTracks()) pc.addTrack(track, videoStream);
+    for (const track of activeCall.localStream.getAudioTracks()) {
+        pc.addTrack(track, activeCall.localStream);
+    }
+
+    const remoteStream = new MediaStream();
+    const { tile, video } = createCallVideoTile(username);
+    video.srcObject = remoteStream;
+    const peer = { pc, stream: remoteStream, tile, video, pendingCandidates: [] };
+    activeCall.peers.set(username, peer);
+    pc.onicecandidate = (event) => {
+        if (event.candidate) {
+            sendCallSignal("ice", activeCall?.id, {
+                target: username,
+                candidate: event.candidate.toJSON(),
+            });
+        }
+    };
+    pc.ontrack = (event) => {
+        const incomingStream = event.streams[0];
+        if (incomingStream) {
+            peer.video.srcObject = incomingStream;
+            peer.stream = incomingStream;
+        } else if (!peer.stream.getTracks().some((track) => track.id === event.track.id)) {
+            peer.stream.addTrack(event.track);
+        }
+        peer.tile.classList.toggle(
+            "audio-only",
+            !peer.stream.getVideoTracks().some((track) => track.enabled),
+        );
+        peer.video.play().catch(() => {
+            setCallStatus(`Nhấn Phát trên khung video của ${username} để bật hình/tiếng.`);
+        });
+    };
+    pc.onconnectionstatechange = () => {
+        if (!activeCall || !activeCall.peers.has(username)) return;
+        if (pc.connectionState === "failed") {
+            setCallStatus(`Không kết nối được với ${username}. Hãy thử cùng Wi-Fi hoặc cấu hình TURN.`);
+        } else if (pc.connectionState === "connected") {
+            renderCallStatus();
+        }
+    };
+    return peer;
+}
+
+async function flushCallCandidates(peer) {
+    for (const candidate of peer.pendingCandidates.splice(0)) {
+        await peer.pc.addIceCandidate(candidate);
+    }
+}
+
+async function createCallOffer(username) {
+    const peer = createCallPeer(username);
+    const offer = await peer.pc.createOffer();
+    await peer.pc.setLocalDescription(offer);
+    if (!sendCallSignal("offer", activeCall?.id, {
+        target: username,
+        description: peer.pc.localDescription,
+    })) {
+        throw new Error("Mất kết nối chat; không gửi được lời mời kết nối video.");
+    }
+}
+
+async function handleCallSignal(data) {
+    if (data.sender === currentUsername) return;
+
+    if (data.action === "invite") {
+        if (activeCall || pendingCallInvite) {
+            sendCallSignal("reject", data.call_id);
+            return;
+        }
+        pendingCallInvite = { ...data, room: currentRoom };
+        updateVideoCallButton();
+        if (callTitle) callTitle.textContent = currentRoom.startsWith("group_") ? "Cuộc gọi nhóm" : "Cuộc gọi video";
+        if (callIncomingText) callIncomingText.textContent = `${data.sender} đang mời bạn tham gia cuộc gọi video.`;
+        callIncoming?.classList.remove("hidden");
+        callVideoGrid?.classList.add("hidden");
+        callControls?.classList.add("hidden");
+        callCloseButton?.classList.add("hidden");
+        callOverlay?.classList.remove("hidden");
+        setCallStatus("Cuộc gọi đến");
+        return;
+    }
+
+    if (data.action === "reject") {
+        if (activeCall?.id === data.call_id) {
+            setCallStatus(`${data.sender} đã từ chối cuộc gọi.`);
+        }
+        return;
+    }
+    if (data.action === "peer_left") {
+        if (activeCall?.id === data.call_id) closeCallPeer(data.sender);
+        return;
+    }
+    if (data.action === "join") {
+        if (!activeCall || activeCall.id !== data.call_id || data.sender === currentUsername) return;
+        activeCall.participants.add(data.sender);
+        renderCallStatus();
+        try {
+            await createCallOffer(data.sender);
+        } catch (error) {
+            console.error("Không thể kết nối người tham gia cuộc gọi:", error);
+            setCallStatus(error.message || `Không thể kết nối với ${data.sender}.`);
+        }
+        return;
+    }
+    if (!activeCall || activeCall.id !== data.call_id || data.target !== currentUsername) return;
+    activeCall.participants.add(data.sender);
+    renderCallStatus();
+
+    try {
+        if (data.action === "offer") {
+            const peer = createCallPeer(data.sender);
+            await peer.pc.setRemoteDescription(data.description);
+            await flushCallCandidates(peer);
+            const answer = await peer.pc.createAnswer();
+            await peer.pc.setLocalDescription(answer);
+            if (!sendCallSignal("answer", activeCall.id, {
+                target: data.sender,
+                description: peer.pc.localDescription,
+            })) throw new Error("Mất kết nối chat; không gửi được phản hồi cuộc gọi.");
+        } else if (data.action === "answer") {
+            const peer = activeCall.peers.get(data.sender);
+            if (!peer) return;
+            await peer.pc.setRemoteDescription(data.description);
+            await flushCallCandidates(peer);
+        } else if (data.action === "ice") {
+            const peer = activeCall.peers.get(data.sender);
+            if (!peer) return;
+            if (peer.pc.remoteDescription) await peer.pc.addIceCandidate(data.candidate);
+            else peer.pendingCandidates.push(data.candidate);
+        }
+    } catch (error) {
+        console.error("Không thể xử lý tín hiệu cuộc gọi:", error);
+        setCallStatus(`Lỗi kết nối với ${data.sender}. Hãy kiểm tra mạng hoặc bật HTTPS.`);
+    }
+}
+
+async function acquireCallMedia() {
+    if (!window.RTCPeerConnection || !window.MediaStream) {
+        throw new Error("Trình duyệt này không hỗ trợ gọi video WebRTC.");
+    }
+    if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+        throw new Error("Trình duyệt yêu cầu HTTPS để dùng camera/micro trên thiết bị khác. Hãy mở trang bằng HTTPS.");
+    }
+    return navigator.mediaDevices.getUserMedia({
+        audio: true,
+        video: { width: { ideal: 1280 }, height: { ideal: 720 } },
+    });
+}
+
+function prepareActiveCall(callId, initiator, localStream) {
+    activeCall = {
+        id: callId,
+        room: currentRoom,
+        initiator,
+        localStream,
+        screenStream: null,
+        localTile: null,
+        peers: new Map(),
+        participants: new Set([currentUsername]),
+    };
+    callIncoming?.classList.add("hidden");
+    callVideoGrid?.classList.remove("hidden");
+    callControls?.classList.remove("hidden");
+    callCloseButton?.classList.add("hidden");
+    callOverlay?.classList.remove("hidden");
+    if (callTitle) callTitle.textContent = currentRoom.startsWith("group_") ? "Cuộc gọi nhóm" : "Cuộc gọi video";
+    setCallLocalStream(localStream);
+    if (callMicButton) {
+        callMicButton.textContent = "🎙️ Tắt mic";
+        callMicButton.setAttribute("aria-pressed", "true");
+    }
+    if (callCameraButton) {
+        callCameraButton.textContent = "📷 Tắt camera";
+        callCameraButton.setAttribute("aria-pressed", "true");
+    }
+    if (callScreenButton) {
+        callScreenButton.textContent = "🖥️ Chia sẻ màn hình";
+        callScreenButton.setAttribute("aria-pressed", "false");
+    }
+    updateVideoCallButton();
+    renderCallStatus();
+}
+
+async function startVideoCall() {
+    if (!currentRoom || socket?.readyState !== WebSocket.OPEN || activeCall) return;
+    const callRoom = currentRoom;
+    const callSocket = socket;
+    let localStream = null;
+    try {
+        localStream = await acquireCallMedia();
+        if (currentRoom !== callRoom || socket !== callSocket || socket?.readyState !== WebSocket.OPEN) {
+            localStream.getTracks().forEach((track) => track.stop());
+            return;
+        }
+        const callId = crypto.randomUUID ?
+            crypto.randomUUID() :
+            ([...crypto.getRandomValues(new Uint8Array(16))]
+                .map((value) => value.toString(16).padStart(2, "0"))
+                .join(""));
+        prepareActiveCall(callId, currentUsername, localStream);
+        if (!sendCallSignal("invite", callId)) {
+            finishVideoCall(false);
+            alert("Không gửi được lời mời. Hãy kết nối lại chat rồi thử lại.");
+            return;
+        }
+        setCallStatus("Đang mời thành viên trong cuộc trò chuyện...");
+    } catch (error) {
+        if (localStream && activeCall?.localStream !== localStream) {
+            localStream.getTracks().forEach((track) => track.stop());
+        }
+        console.error("Không thể bắt đầu cuộc gọi video:", error);
+        alert(error.message || "Không thể truy cập camera hoặc micro. Hãy kiểm tra quyền truy cập của trình duyệt.");
+    }
+}
+
+async function acceptVideoCall() {
+    const invite = pendingCallInvite;
+    if (!invite || invite.room !== currentRoom || socket?.readyState !== WebSocket.OPEN) return;
+    let localStream = null;
+    try {
+        localStream = await acquireCallMedia();
+        if (pendingCallInvite?.call_id !== invite.call_id || socket?.readyState !== WebSocket.OPEN) {
+            localStream.getTracks().forEach((track) => track.stop());
+            return;
+        }
+        pendingCallInvite = null;
+        prepareActiveCall(invite.call_id, invite.sender, localStream);
+        activeCall.participants.add(invite.sender);
+        renderCallStatus();
+        if (!sendCallSignal("join", invite.call_id)) finishVideoCall(false);
+    } catch (error) {
+        if (localStream && activeCall?.localStream !== localStream) {
+            localStream.getTracks().forEach((track) => track.stop());
+        }
+        console.error("Không thể tham gia cuộc gọi video:", error);
+        setCallStatus(error.message || "Không thể truy cập camera hoặc micro.");
+    }
+}
+
+function rejectVideoCall() {
+    if (pendingCallInvite) sendCallSignal("reject", pendingCallInvite.call_id);
+    pendingCallInvite = null;
+    callOverlay?.classList.add("hidden");
+    callIncoming?.classList.add("hidden");
+    updateVideoCallButton();
+}
+
+function finishVideoCall(notify = true) {
+    const call = activeCall;
+    if (notify && call && call.room === currentRoom) sendCallSignal("leave", call.id);
+    if (notify && pendingCallInvite?.room === currentRoom) {
+        sendCallSignal("reject", pendingCallInvite.call_id);
+    }
+    activeCall = null;
+    if (call) {
+        for (const peer of call.peers.values()) peer.pc.close();
+        for (const track of call.localStream.getTracks()) track.stop();
+        for (const track of call.screenStream?.getTracks() || []) track.stop();
+    }
+    pendingCallInvite = null;
+    callVideoGrid?.replaceChildren();
+    callOverlay?.classList.add("hidden");
+    callIncoming?.classList.add("hidden");
+    callVideoGrid?.classList.remove("hidden");
+    callControls?.classList.add("hidden");
+    callCloseButton?.classList.add("hidden");
+    updateVideoCallButton();
+}
+
+async function toggleCallScreenShare() {
+    if (!activeCall) return;
+    if (activeCall.screenStream) {
+        stopCallScreenShare();
+        return;
+    }
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+        setCallStatus("Trình duyệt này không hỗ trợ chia sẻ màn hình.");
+        return;
+    }
+    try {
+        const stream = await navigator.mediaDevices.getDisplayMedia({ video: true });
+        if (!activeCall) {
+            stream.getTracks().forEach((track) => track.stop());
+            return;
+        }
+        activeCall.screenStream = stream;
+        const screenTrack = stream.getVideoTracks()[0];
+        for (const peer of activeCall.peers.values()) {
+            const sender = peer.pc.getSenders().find((item) => item.track?.kind === "video");
+            if (sender) await sender.replaceTrack(screenTrack);
+        }
+        setCallLocalStream(stream, true);
+        if (callScreenButton) {
+            callScreenButton.textContent = "⏹ Dừng chia sẻ";
+            callScreenButton.setAttribute("aria-pressed", "true");
+        }
+        if (callCameraButton) callCameraButton.disabled = true;
+        screenTrack.addEventListener("ended", stopCallScreenShare, { once: true });
+        setCallStatus("Đang chia sẻ màn hình.");
+    } catch (error) {
+        if (error.name !== "NotAllowedError") {
+            console.error("Không thể chia sẻ màn hình:", error);
+            setCallStatus("Không thể chia sẻ màn hình. Hãy thử cấp quyền hoặc dùng trình duyệt khác.");
+        }
+    }
+}
+
+function stopCallScreenShare() {
+    if (!activeCall?.screenStream) return;
+    const call = activeCall;
+    const cameraTrack = call.localStream.getVideoTracks()[0];
+    call.screenStream.getTracks().forEach((track) => track.stop());
+    call.screenStream = null;
+    if (cameraTrack) {
+        for (const peer of call.peers.values()) {
+            const sender = peer.pc.getSenders().find((item) => item.track?.kind === "video");
+            if (sender) sender.replaceTrack(cameraTrack).catch((error) => {
+                console.error("Không thể khôi phục camera:", error);
+            });
+        }
+    }
+    setCallLocalStream(call.localStream);
+    if (callScreenButton) {
+        callScreenButton.textContent = "🖥️ Chia sẻ màn hình";
+        callScreenButton.setAttribute("aria-pressed", "false");
+    }
+    if (callCameraButton) callCameraButton.disabled = false;
+    renderCallStatus();
+}
+
+if (videoCallButton) videoCallButton.addEventListener("click", startVideoCall);
+if (callAcceptButton) callAcceptButton.addEventListener("click", acceptVideoCall);
+if (callRejectButton) callRejectButton.addEventListener("click", rejectVideoCall);
+if (callHangupButton) callHangupButton.addEventListener("click", () => finishVideoCall());
+if (callCloseButton) callCloseButton.addEventListener("click", () => finishVideoCall());
+if (callMicButton) {
+    callMicButton.addEventListener("click", () => {
+        const track = activeCall?.localStream.getAudioTracks()[0];
+        if (!track) return;
+        track.enabled = !track.enabled;
+        callMicButton.textContent = track.enabled ? "🎙️ Tắt mic" : "🔇 Bật mic";
+        callMicButton.setAttribute("aria-pressed", String(track.enabled));
+    });
+}
+if (callCameraButton) {
+    callCameraButton.addEventListener("click", () => {
+        const track = activeCall?.localStream.getVideoTracks()[0];
+        if (!track) return;
+        track.enabled = !track.enabled;
+        callCameraButton.textContent = track.enabled ? "📷 Tắt camera" : "🚫 Bật camera";
+        callCameraButton.setAttribute("aria-pressed", String(track.enabled));
+    });
+}
+if (callScreenButton) callScreenButton.addEventListener("click", toggleCallScreenShare);
+
+async function switchPrivateChat(targetUser, avatar) {
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+    reconnectingRoom = "";
+    reconnectAttempts = 0;
+    clearPendingReply();
+    finishVideoCall();
+    resetMusicSyncSession(true);
+    pendingMusicInvite = null;
+    if (musicInviteBanner) musicInviteBanner.classList.add("hidden");
+    currentTargetUser = targetUser;
+    if (worldOpenButton) worldOpenButton.disabled = false;
+    if (perspectiveOpenButton) perspectiveOpenButton.disabled = true;
+    if (perspectiveModal) perspectiveModal.classList.add("hidden");
+    if (perspectiveRefreshTimer) clearInterval(perspectiveRefreshTimer);
+    perspectiveRefreshTimer = null;
+    if (worldModal) worldModal.classList.add("hidden");
+    stopSharedPetRefresh();
+    clearMemorySource();
+    if (socket) {
+        const oldSocket = socket;
+        socket = null;
+        oldSocket.close();
+    }
+    currentRoom = getPrivateRoomId(currentUsername, targetUser);
+    updateVideoCallButton();
+    if (conversationInfoButton) conversationInfoButton.disabled = false;
+    updateMusicShareControls();
+    if (headerName) headerName.textContent = targetUser;
+    setAvatarImage(headerAvatar, avatar);
+    if (headerStatus) {
+        headerStatus.textContent = "đang kết nối...";
+        headerStatus.classList.remove("is-online");
+    }
+    setAvatarImage(conversationInfoAvatar, avatar);
+    if (chatLayout) chatLayout.classList.add("mobile-chat-open");
+    renderUsersList();
+    renderGroupsList();
+    void openConversationInfo(false);
+
+    try {
+        await loadHistory(currentRoom);
+        await markChatRead(currentRoom);
+        connectWebSocket(currentRoom, currentUsername);
+    } catch (error) {
+        alert(error.message || "Không thể mở cuộc trò chuyện.");
+    }
+}
+
+function updateConversationInfoTab(selectedTab) {
+    for (const tab of conversationInfoModal?.querySelectorAll("[data-info-tab]") || []) {
+        const selected = tab.dataset.infoTab === selectedTab;
+        tab.classList.toggle("active", selected);
+        tab.setAttribute("aria-selected", String(selected));
+        if (tab === document.activeElement && !selected) tab.blur();
+    }
+    for (const panel of conversationInfoModal?.querySelectorAll(".conversation-info-panel") || []) {
+        panel.classList.toggle("hidden", panel.id !== `shared-${selectedTab}-panel`);
+    }
+}
+
+function setSharedContentStatus(panel, message) {
+    const status = panel?.querySelector(".shared-content-status");
+    if (status) {
+        status.textContent = message;
+        status.classList.toggle("hidden", !message);
+    }
+}
+
+function renderSharedImages(images) {
+    sharedImagesList?.replaceChildren();
+    const panel = document.getElementById("shared-images-panel");
+    setSharedContentStatus(panel, images.length ? "" : "Chưa có hình ảnh nào được chia sẻ.");
+    for (const image of images) {
+        const item = document.createElement("figure");
+        item.className = "shared-image-item";
+        const thumbnail = document.createElement("img");
+        thumbnail.alt = `Ảnh được chia sẻ bởi ${image.sender || "thành viên"}`;
+        thumbnail.loading = "lazy";
+        loadProtectedMedia(thumbnail, image.url);
+        const caption = document.createElement("figcaption");
+        caption.textContent = [image.sender, image.timestamp].filter(Boolean).join(" · ");
+        item.append(thumbnail, caption);
+        sharedImagesList?.append(item);
+    }
+}
+
+function renderSharedLinks(links) {
+    sharedLinksList?.replaceChildren();
+    const panel = document.getElementById("shared-links-panel");
+    const safeLinks = [];
+    for (const link of links) {
+        let parsedUrl;
+        try {
+            parsedUrl = new URL(link.url);
+        } catch {
+            continue;
+        }
+        if (!["http:", "https:"].includes(parsedUrl.protocol)) continue;
+        safeLinks.push({ ...link, parsedUrl });
+    }
+    setSharedContentStatus(panel, safeLinks.length ? "" : "Chưa có liên kết nào được chia sẻ.");
+    for (const link of safeLinks) {
+        const item = document.createElement("a");
+        item.className = "shared-link-item";
+        item.href = link.parsedUrl.href;
+        item.target = "_blank";
+        item.rel = "noopener noreferrer";
+        const host = document.createElement("strong");
+        host.textContent = link.parsedUrl.hostname;
+        const address = document.createElement("span");
+        address.textContent = link.url;
+        const caption = document.createElement("small");
+        caption.textContent = [link.sender, link.timestamp].filter(Boolean).join(" · ");
+        item.append(host, address, caption);
+        sharedLinksList?.append(item);
+    }
+    if (sharedLinksList?.childElementCount && panel) setSharedContentStatus(panel, "");
+}
+
+function renderSharedMembers(group) {
+    sharedMembersList?.replaceChildren();
+    for (const username of group?.members || []) {
+        const item = document.createElement("div");
+        item.className = "shared-member-item";
+        const avatar = document.createElement("span");
+        avatar.className = "shared-member-avatar";
+        avatar.setAttribute("aria-hidden", "true");
+        avatar.textContent = Array.from(username)[0]?.toLocaleUpperCase() || "?";
+        const name = document.createElement("strong");
+        name.textContent = username;
+        const role = document.createElement("small");
+        role.textContent = username === currentUsername
+            ? "Bạn"
+            : username === group.created_by
+                ? "Trưởng nhóm"
+                : "Thành viên";
+        item.append(avatar, name, role);
+        sharedMembersList?.append(item);
+    }
+}
+
+async function openConversationInfo(showPanel = true) {
+    const room = currentRoom;
+    if (!room || !conversationInfoModal) return;
+    const group = groups.find((item) => item.id === room);
+    const title = headerName?.textContent || "Cuộc trò chuyện";
+    if (conversationInfoTitle) conversationInfoTitle.textContent = title;
+    if (conversationInfoName) conversationInfoName.textContent = title;
+    if (conversationInfoStatus) {
+        conversationInfoStatus.textContent = group
+            ? `${group.members.length} thành viên${group.created_by ? ` · Tạo bởi ${group.created_by}` : ""}`
+            : headerStatus?.textContent || "Trò chuyện riêng";
+    }
+    sharedMembersTab?.classList.toggle("hidden", !group);
+    const quickMembersButton = document.getElementById("conversation-quick-members");
+    quickMembersButton?.classList.toggle("hidden", !group);
+    const quickWorldButton = document.getElementById("conversation-quick-world");
+    const quickPerspectiveButton = document.getElementById("conversation-quick-perspective");
+    if (quickWorldButton) quickWorldButton.disabled = Boolean(worldOpenButton?.disabled);
+    if (quickPerspectiveButton) quickPerspectiveButton.disabled = Boolean(perspectiveOpenButton?.disabled);
+    if (group) renderSharedMembers(group);
+    updateConversationInfoTab("images");
+    renderSharedImages([]);
+    renderSharedLinks([]);
+    setSharedContentStatus(document.getElementById("shared-images-panel"), "Đang tải ảnh đã chia sẻ...");
+    setSharedContentStatus(document.getElementById("shared-links-panel"), "Đang tải liên kết đã chia sẻ...");
+    const isMobile = window.matchMedia("(max-width: 700px)").matches;
+    if (isMobile && !showPanel) {
+        conversationInfoModal.classList.add("hidden");
+    } else {
+        conversationInfoModal.classList.remove("hidden");
+    }
+    conversationInfoModal.classList.toggle("mobile-info-open", isMobile && showPanel);
+    conversationInfoModal.classList.toggle("tablet-info-open", !isMobile && window.innerWidth <= 1200 && showPanel);
+    try {
+        const shared = await apiFetch(`/messages/${encodeURIComponent(room)}/shared`);
+        if (currentRoom !== room || conversationInfoModal.classList.contains("hidden")) return;
+        renderSharedImages(shared.images || []);
+        renderSharedLinks(shared.links || []);
+    } catch (error) {
+        console.error("Không thể tải ảnh và liên kết đã chia sẻ:", error);
+        setSharedContentStatus(document.getElementById("shared-images-panel"), "Không thể tải ảnh đã chia sẻ.");
+        setSharedContentStatus(document.getElementById("shared-links-panel"), "Không thể tải liên kết đã chia sẻ.");
+    }
+}
+
+conversationInfoButton?.addEventListener("click", () => openConversationInfo(true));
+conversationInfoCloseButton?.addEventListener("click", () => {
+    conversationInfoModal?.classList.remove("mobile-info-open");
+    conversationInfoModal?.classList.add("hidden");
+});
+conversationInfoModal?.addEventListener("click", (event) => {
+    if (event.target === conversationInfoModal) {
+        conversationInfoModal.classList.remove("mobile-info-open");
+        conversationInfoModal.classList.add("hidden");
+    }
+});
+document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+        conversationInfoModal?.classList.remove("mobile-info-open");
+        conversationInfoModal?.classList.add("hidden");
+    }
+});
+conversationInfoModal?.querySelectorAll("[data-info-tab]").forEach((tab) => {
+    tab.addEventListener("click", () => updateConversationInfoTab(tab.dataset.infoTab));
+});
+document.getElementById("conversation-quick-call")?.addEventListener("click", () => videoCallButton?.click());
+document.getElementById("conversation-quick-world")?.addEventListener("click", () => worldOpenButton?.click());
+document.getElementById("conversation-quick-perspective")?.addEventListener("click", () => perspectiveOpenButton?.click());
+document.getElementById("conversation-quick-pin")?.addEventListener("click", () => {
+    document.querySelector(".tg-chat-item.active .chat-pin-button")?.click();
+});
+document.getElementById("conversation-quick-members")?.addEventListener("click", () => updateConversationInfoTab("members"));
+document.getElementById("header-contacts-btn")?.addEventListener("click", () => openContactsModal("search"));
+document.getElementById("rail-files-btn")?.addEventListener("click", () => {
+    if (!currentRoom) return;
+    openConversationInfo().then(() => updateConversationInfoTab("images"));
+});
+document.getElementById("rail-create-group-btn")?.addEventListener("click", () => openContactsModal("search"));
+document.getElementById("rail-settings-btn")?.addEventListener("click", () => myProfileBtn?.click());
+const themeToggleBtn = document.getElementById("theme-toggle-btn");
+function syncThemeToggle() {
+    if (themeToggleBtn) {
+        themeToggleBtn.textContent = document.documentElement.dataset.theme === "light" ? "🌙" : "☀️";
+    }
+}
+syncThemeToggle();
+themeToggleBtn?.addEventListener("click", () => {
+    const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+    document.documentElement.dataset.theme = next;
+    try { localStorage.setItem(THEME_KEY, next); } catch { /* bỏ qua nếu storage bị chặn */ }
+    syncThemeToggle();
+});
+
+const HISTORY_PAGE_SIZE = 50;
+const loadOlderBtn = document.getElementById("load-older-btn");
+
+function updateLoadOlderButton() {
+    if (loadOlderBtn) loadOlderBtn.classList.toggle("hidden", !hasMoreHistory);
+}
+
+async function loadHistory(room) {
+    if (!messagesContainer) return;
+    messagesContainer.replaceChildren();
+    oldestLoadedMessageId = "";
+    hasMoreHistory = false;
+    updateLoadOlderButton();
+    updatePinnedBar(null);
+    const history = await apiFetch(`/messages/${encodeURIComponent(room)}?limit=${HISTORY_PAGE_SIZE}`);
+    if (currentRoom !== room) return;
+    if (!history.length) {
+        showEmptyConversation(
+            room === GOLD_ROOM_ID ? "Chưa có tín hiệu nào" : "Bắt đầu cuộc trò chuyện",
+            room === GOLD_ROOM_ID
+                ? "Bot Giá Vàng sẽ tự đăng giá, dự báo và cảnh báo vào phòng này."
+                : "Gửi lời chào đầu tiên để mở đầu câu chuyện của hai bạn.",
+            room === GOLD_ROOM_ID ? "📈" : "✉",
+        );
+    } else {
+        for (const message of history) renderMessage(message);
+        oldestLoadedMessageId = history[0]._id || "";
+        hasMoreHistory = history.length >= HISTORY_PAGE_SIZE;
+    }
+    updateLoadOlderButton();
+    refreshPinnedBar(room);
+    scrollToBottom();
+}
+
+async function loadOlderMessages() {
+    if (!currentRoom || !oldestLoadedMessageId || !hasMoreHistory || !messagesContainer) return;
+    const room = currentRoom;
+    const before = oldestLoadedMessageId;
+    const previousHeight = messagesContainer.scrollHeight;
+    const older = await apiFetch(
+        `/messages/${encodeURIComponent(room)}?limit=${HISTORY_PAGE_SIZE}&before=${encodeURIComponent(before)}`,
+    );
+    if (room !== currentRoom || !older.length) {
+        hasMoreHistory = false;
+        updateLoadOlderButton();
+        return;
+    }
+    // Render tạm vào fragment rồi chèn lên đầu để giữ thứ tự thời gian.
+    const anchor = messagesContainer.firstChild;
+    const rendered = [];
+    for (const message of older) {
+        const beforeCount = messagesContainer.childElementCount;
+        renderMessage(message);
+        const node = messagesContainer.lastElementChild;
+        if (node && messagesContainer.childElementCount > beforeCount) rendered.push(node);
+    }
+    for (let i = rendered.length - 1; i >= 0; i -= 1) {
+        messagesContainer.insertBefore(rendered[i], anchor);
+    }
+    oldestLoadedMessageId = older[0]._id || before;
+    hasMoreHistory = older.length >= HISTORY_PAGE_SIZE;
+    updateLoadOlderButton();
+    messagesContainer.scrollTop += messagesContainer.scrollHeight - previousHeight;
+}
+
+if (loadOlderBtn) loadOlderBtn.addEventListener("click", () => {
+    loadOlderMessages().catch((error) => console.error("Không thể tải tin cũ hơn:", error));
+});
+
+async function markChatRead(room) {
+    if (!room || room !== currentRoom || document.visibilityState !== "visible") return;
+    try {
+        await apiFetch(`/chat-state/read/${encodeURIComponent(room)}`, { method: "POST" });
+        unreadCounts[room] = 0;
+        renderGroupsList();
+        renderUsersList();
+        document.title = Object.values(unreadCounts).reduce((total, count) => total + count, 0)
+            ? `(${Object.values(unreadCounts).reduce((total, count) => total + count, 0)}) Chat Realtime`
+            : "Ứng dụng chat";
+    } catch (error) {
+        console.error("Không thể cập nhật tin đã đọc:", error);
+    }
+}
+
+function startHeartbeat(activeSocket) {
+    stopHeartbeat();
+    heartbeatTimer = setInterval(() => {
+        if (socket === activeSocket && activeSocket.readyState === WebSocket.OPEN) {
+            try { activeSocket.send(JSON.stringify({ type: "ping" })); } catch { /* onclose sẽ xử lý */ }
+        }
+    }, 25000);
+}
+
+function stopHeartbeat() {
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+}
+
+const typingIndicator = document.getElementById("typing-indicator");
+
+function renderTypingIndicator() {
+    if (!typingIndicator) return;
+    const names = [...typingUsers.keys()];
+    if (!names.length) {
+        typingIndicator.classList.add("hidden");
+        typingIndicator.textContent = "";
+        return;
+    }
+    typingIndicator.textContent = names.length === 1
+        ? `${names[0]} đang nhập…`
+        : `${names.slice(0, 2).join(", ")}${names.length > 2 ? ` và ${names.length - 2} người khác` : ""} đang nhập…`;
+    typingIndicator.classList.remove("hidden");
+}
+
+function noteTyping(username, isTyping) {
+    if (!username || username === currentUsername) return;
+    if (isTyping) {
+        typingUsers.set(username, Date.now() + 4000);
+    } else {
+        typingUsers.delete(username);
+    }
+    renderTypingIndicator();
+}
+
+setInterval(() => {
+    const now = Date.now();
+    let changed = false;
+    for (const [name, expires] of typingUsers) {
+        if (expires <= now) { typingUsers.delete(name); changed = true; }
+    }
+    if (changed) renderTypingIndicator();
+}, 1000);
+
+function sendTyping(isTyping) {
+    if (!socket || socket.readyState !== WebSocket.OPEN || !currentRoom) return;
+    const now = Date.now();
+    if (isTyping && now - lastTypingSentAt < 2500) return;
+    lastTypingSentAt = now;
+    try { socket.send(JSON.stringify({ type: "typing", is_typing: isTyping })); } catch { /* bỏ qua */ }
+}
+
+function noteComposerTyping() {
+    sendTyping(true);
+    if (typingStopTimer) clearTimeout(typingStopTimer);
+    typingStopTimer = setTimeout(() => sendTyping(false), 3000);
+}
+
+function stopComposerTyping() {
+    if (typingStopTimer) clearTimeout(typingStopTimer);
+    typingStopTimer = null;
+    lastTypingSentAt = 0;
+    sendTyping(false);
+}
+
+const pinnedBar = document.getElementById("pinned-messages-bar");
+const pinnedPreview = document.getElementById("pinned-messages-preview");
+let latestPinnedMessage = null;
+
+if (pinnedBar) {
+    const goToPinned = () => {
+        if (!latestPinnedMessage?._id) return;
+        const target = document.getElementById(`msg-${latestPinnedMessage._id}`);
+        if (target) {
+            target.scrollIntoView({ behavior: "smooth", block: "center" });
+            target.classList.add("message-reply-target");
+            setTimeout(() => target.classList.remove("message-reply-target"), 1400);
+        }
+    };
+    pinnedBar.addEventListener("click", goToPinned);
+    pinnedBar.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") { event.preventDefault(); goToPinned(); }
+    });
+}
+
+
+function updatePinnedBar(message) {
+    if (!pinnedBar || !pinnedPreview) return;
+    if (!message) {
+        latestPinnedMessage = null;
+        pinnedBar.classList.add("hidden");
+        return;
+    }
+    latestPinnedMessage = message;
+    pinnedPreview.textContent = `${message.sender || ""}: ${String(message.content || "").slice(0, 90)}`;
+    pinnedBar.classList.remove("hidden");
+}
+
+async function refreshPinnedBar(room) {
+    try {
+        const pinned = await apiFetch(`/messages/${encodeURIComponent(room)}/pinned`);
+        if (room !== currentRoom) return;
+        updatePinnedBar(pinned.length ? pinned[pinned.length - 1] : null);
+    } catch (error) {
+        console.error("Không thể tải tin đã ghim:", error);
+    }
+}
+
+function applyPinUpdate(messageId, isPinned) {
+    const item = document.getElementById(`msg-${messageId}`);
+    if (item) {
+        item.classList.toggle("is-pinned", Boolean(isPinned));
+        item.querySelector(".message-pin-badge")?.remove();
+        if (isPinned) {
+            const badge = document.createElement("div");
+            badge.className = "message-pin-badge";
+            badge.textContent = "📌 Đã ghim";
+            item.prepend(badge);
+        }
+        const pinBtn = item.querySelector(".msg-pin-action");
+        if (pinBtn) pinBtn.textContent = isPinned ? "Bỏ ghim" : "📌 Ghim";
+    }
+    if (currentRoom) refreshPinnedBar(currentRoom);
+}
+
+function connectWebSocket(room, username) {
+    const endpoint = `${WS_BASE}/${encodeURIComponent(room)}/${encodeURIComponent(username)}`;
+    const activeSocket = new WebSocket(endpoint, [`bearer.${accessToken}`, "chat"]);
+    socket = activeSocket;
+    reconnectingRoom = room;
+    activeSocket.onopen = () => {
+        reconnectAttempts = 0;
+        if (reconnectTimer) clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+        startHeartbeat(activeSocket);
+        if (socket === activeSocket && headerStatus) {
+            headerStatus.textContent = "đã kết nối";
+            headerStatus.classList.remove("is-online");
+        }
+        if (room === currentRoom) {
+            loadHistory(room).then(() => markChatRead(room)).catch((error) => {
+                console.error("Không thể đồng bộ tin nhắn sau khi kết nối lại:", error);
+            });
+        }
+        updateMusicShareControls();
+        updateVideoCallButton();
+    };
+    activeSocket.onmessage = (event) => {
+        let data;
+        try {
+            data = JSON.parse(event.data);
+        } catch {
+            console.error("Backend gửi dữ liệu WebSocket không hợp lệ.");
+            return;
+        }
+
+        if (data.type === "pong") {
+            // Heartbeat OK, không cần hiển thị gì.
+        } else if (data.type === "typing") {
+            noteTyping(data.username, data.is_typing);
+        } else if (data.type === "pin_update") {
+            applyPinUpdate(data._id, data.is_pinned);
+        } else if (data.type === "presence") {
+            setPresence(data.username, data.online);
+        } else if (data.type === "shared_pet_update") {
+            if (data.room === currentRoom && worldModal && !worldModal.classList.contains("hidden")) {
+                renderSharedPet(data.pet);
+                if (worldFeedback) {
+                    worldFeedback.textContent = data.message || "";
+                    worldFeedback.classList.remove("error");
+                }
+            }
+        } else if (data.type === "edit_message") {
+            const message = document.getElementById(`msg-${data._id}`);
+            const body = message?.querySelector(".content > span");
+            if (body) {
+                body.replaceChildren();
+                appendTextWithMentions(body, data.new_content);
+                body.append(" (đã sửa)");
+            }
+        } else if (data.type === "poll_update") {
+            const message = document.getElementById(`msg-${data._id}`);
+            const card = message?.querySelector(".poll-card");
+            if (card && data.poll) renderPollCard(card, data._id, data.poll);
+        } else if (data.type === "reaction_update") {
+            const message = document.getElementById(`msg-${data._id}`);
+            const reactions = message?.querySelector(".message-reactions");
+            if (reactions) renderMessageReactions(reactions, data.reactions);
+        } else if (data.type === "delivery_receipt") {
+            const message = document.getElementById(`msg-${data.message_id}`);
+            const status = message?.querySelector(".message-delivery-status");
+            if (status) {
+                status.dataset.delivered = JSON.stringify(data.delivered_to || []);
+                status.textContent = currentRoom.startsWith("group_")
+                    ? `Đã nhận (${(data.delivered_to || []).length})`
+                    : "Đã nhận";
+            }
+        } else if (data.type === "read_receipt") {
+            if (data.reader !== currentUsername) {
+                messagesContainer?.querySelectorAll(".msg.sent .message-delivery-status").forEach((status) => {
+                    const readers = new Set(JSON.parse(status.dataset.readers || "[]"));
+                    readers.add(data.reader);
+                    status.dataset.readers = JSON.stringify([...readers]);
+                    status.textContent = currentRoom.startsWith("group_")
+                        ? `Đã xem (${readers.size})`
+                        : "Đã xem";
+                    status.classList.add("is-read");
+                });
+            }
+        } else if (data.type === "delete_message") {
+            const message = document.getElementById(`msg-${data._id}`);
+            if (message) {
+                message.querySelector(".content").textContent = "Tin nhắn đã được thu hồi";
+                message.querySelector(".content").classList.add("deleted");
+                message.classList.remove("is-pinned");
+                message.querySelector(".message-pin-badge")?.remove();
+                message.querySelector(".msg-actions")?.remove();
+                message.querySelector(".message-reactions")?.remove();
+                message.querySelector(".msg-reaction-picker")?.remove();
+                if (latestPinnedMessage?._id === data._id && currentRoom) refreshPinnedBar(currentRoom);
+            }
+        } else if (data.type === "call_signal") {
+            handleCallSignal(data);
+        } else if (data.type === "music_sync") {
+            handleMusicSyncEvent(data);
+        } else if (data.type === "error") {
+            if (
+                outgoingMusicInvite &&
+                data.message?.startsWith("Cần có ít nhất một thành viên đang mở cuộc trò chuyện này")
+            ) {
+                outgoingMusicInvite = false;
+                musicSyncActive = false;
+                musicSyncRoom = "";
+                musicSyncLeader = "";
+                musicSharedParticipants.clear();
+                if (musicShareStatus) musicShareStatus.textContent = data.message;
+                setSharedTheaterVisible(false);
+                updateMusicShareControls();
+            }
+            if (activeCall) {
+                setCallStatus(data.message);
+                if (data.message.includes("đã đủ") || data.message.includes("không còn hoạt động")) {
+                    finishVideoCall(false);
+                }
+            }
+            alert(data.message);
+        } else {
+            renderMessage(data);
+            if (data.type === "chat" && data.sender !== currentUsername && activeSocket.readyState === WebSocket.OPEN) {
+                activeSocket.send(JSON.stringify({
+                    type: "message_delivered",
+                    message_id: data._id,
+                }));
+            }
+            scrollToBottom();
+            if (data.sender !== currentUsername && document.visibilityState === "visible") {
+                markChatRead(room);
+            } else if (
+                data.sender !== currentUsername &&
+                document.visibilityState === "hidden" &&
+                "Notification" in window &&
+                Notification.permission === "granted" &&
+                typeof data.content === "string" &&
+                data.content.toLocaleLowerCase().includes(`@${currentUsername}`.toLocaleLowerCase())
+            ) {
+                new Notification(`Được nhắc đến trong ${headerName?.textContent || "cuộc trò chuyện"}`, {
+                    body: data.content.slice(0, 160),
+                });
+            }
+            if (worldModal && !worldModal.classList.contains("hidden")) refreshWorld();
+        }
+    };
+    activeSocket.onclose = (event) => {
+        if (socket !== activeSocket) return;
+        socket = null;
+        stopHeartbeat();
+        typingUsers.clear();
+        renderTypingIndicator();
+        setPresence(currentTargetUser, false);
+        if (musicSyncRoom === room) resetMusicSyncSession(false);
+        if (activeCall?.room === room || pendingCallInvite?.room === room) finishVideoCall(false);
+        updateMusicShareControls();
+        updateVideoCallButton();
+        if (event.code === 4401) {
+            alert("Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.");
+            signOut(false);
+        } else if (event.code === 4403) {
+            reconnectingRoom = "";
+            if (headerStatus) headerStatus.textContent = "không có quyền truy cập";
+        } else if (currentRoom === room && reconnectingRoom === room && !reconnectTimer) {
+            const delay = Math.min(30000, 1000 * (2 ** Math.min(reconnectAttempts, 5)));
+            reconnectAttempts += 1;
+            if (headerStatus) headerStatus.textContent = "mất kết nối · đang thử lại";
+            reconnectTimer = setTimeout(() => {
+                reconnectTimer = null;
+                if (!socket && currentRoom === room && accessToken) connectWebSocket(room, username);
+            }, delay);
+        }
+    };
+    activeSocket.onerror = () => {
+        if (socket === activeSocket && headerStatus) headerStatus.textContent = "mất kết nối";
+    };
+}
+
+function renderMessage(message) {
+    if (!messagesContainer) return;
+    if (message._id && document.getElementById(`msg-${message._id}`)) return;
+    messagesContainer.querySelector(".tg-empty-notice, .chat-welcome, .chat-thread-empty")?.remove();
+    const item = document.createElement("div");
+    const isSent = message.sender === currentUsername;
+    const isBotMessage = Boolean(message.is_bot) || message.sender === GOLD_BOT_USERNAME;
+    item.className = `msg ${isSent ? "sent" : "received"}`;
+    if (isBotMessage) item.classList.add("bot-message");
+    if (message._id) item.id = `msg-${message._id}`;
+    if (message.is_pinned) {
+        item.classList.add("is-pinned");
+        const pinBadge = document.createElement("div");
+        pinBadge.className = "message-pin-badge";
+        pinBadge.textContent = "📌 Đã ghim";
+        item.append(pinBadge);
+    }
+
+    if ((currentRoom.startsWith("group_") || currentRoom === GOLD_ROOM_ID) && !isSent) {
+        const sender = document.createElement("div");
+        sender.className = "tg-group-sender";
+        sender.textContent = isBotMessage ? "Bot Giá Vàng" : (message.sender || "Thành viên");
+        if (isBotMessage) {
+            const badge = document.createElement("span");
+            badge.className = "bot-badge";
+            badge.textContent = "BOT";
+            sender.append(" ", badge);
+        }
+        item.append(sender);
+    }
+
+    const content = document.createElement("div");
+    content.className = "content";
+
+    const textVal = message.content || "";
+    if (message.reply_to) {
+        const quote = document.createElement("button");
+        quote.type = "button";
+        quote.className = "message-reply-quote";
+        const quoteSender = document.createElement("strong");
+        quoteSender.textContent = message.reply_to.sender || "Tin nhắn";
+        const quoteText = document.createElement("span");
+        quoteText.textContent = message.reply_to.content || "Tệp đính kèm";
+        quote.append(quoteSender, quoteText);
+        quote.addEventListener("click", async () => {
+            const room = currentRoom;
+            let original = document.getElementById(`msg-${message.reply_to.id}`);
+            if (!original) {
+                try {
+                    const originalMessage = await apiFetch(
+                        `/messages/${encodeURIComponent(room)}/by-id/${encodeURIComponent(message.reply_to.id)}`,
+                    );
+                    if (room !== currentRoom) return;
+                    renderMessage(originalMessage);
+                    original = document.getElementById(`msg-${message.reply_to.id}`);
+                } catch (error) {
+                    console.error("Không thể mở tin nhắn được trả lời:", error);
+                    return;
+                }
+            }
+            if (original) {
+                original.scrollIntoView({ behavior: "smooth", block: "center" });
+                original.classList.add("message-reply-target");
+                setTimeout(() => original.classList.remove("message-reply-target"), 1400);
+            }
+        });
+        content.append(quote);
+    }
+    if (message.forwarded_from && !message.is_deleted) {
+        const forwarded = document.createElement("div");
+        forwarded.className = "message-forwarded-label";
+        forwarded.textContent = `↪ Chuyển tiếp từ ${message.forwarded_from.sender || "thành viên"}`;
+        content.append(forwarded);
+    }
+    if (isBotMessage && message.title && !message.is_deleted) {
+        const title = document.createElement("strong");
+        title.className = "bot-message-title";
+        title.textContent = message.title;
+        content.append(title);
+    }
+    if (message.is_deleted) {
+        content.textContent = "Tin nhắn đã được thu hồi";
+        content.classList.add("deleted");
+    } else if (textVal.startsWith("/uploads/")) {
+        if (textVal.match(/\.(jpeg|jpg|gif|png|webp)$/i)) {
+            const img = document.createElement("img");
+            img.alt = "Ảnh được chia sẻ trong cuộc trò chuyện";
+            img.style.maxWidth = "260px";
+            img.style.borderRadius = "8px";
+            img.style.marginTop = "4px";
+            img.style.display = "block";
+            content.append(img);
+            loadProtectedMedia(img, textVal);
+        } else if (textVal.match(/\.(mp4|webm)$/i)) {
+            const video = document.createElement("video");
+            video.controls = !textVal.match(/\.webm$/i);
+            video.preload = "metadata";
+            video.style.maxWidth = "260px";
+            video.style.borderRadius = "8px";
+            video.style.marginTop = "4px";
+            video.style.display = video.controls ? "block" : "none";
+            if (!video.controls) {
+                video.addEventListener("loadedmetadata", () => {
+                    if (video.videoWidth === 0) {
+                        createMessageAudioPlayer(content, video);
+                        return;
+                    }
+                    video.controls = true;
+                    video.style.display = "block";
+                }, { once: true });
+            }
+            content.append(video);
+            loadProtectedMedia(video, textVal);
+        } else if (textVal.match(/\.(mp3|m4a|wav|ogg|weba)$/i)) {
+            const audio = document.createElement("audio");
+            audio.preload = "metadata";
+            content.append(audio);
+            createMessageAudioPlayer(content, audio);
+            loadProtectedMedia(audio, textVal);
+        } else {
+            const body = document.createElement("span");
+            body.textContent = textVal;
+            content.append(body);
+        }
+    } else if (message.poll) {
+        const card = document.createElement("div");
+        card.className = "poll-card";
+        renderPollCard(card, message._id, message.poll);
+        content.append(card);
+    } else {
+        const body = document.createElement("span");
+        appendTextWithMentions(body, textVal);
+        if (message.is_edited) body.append(" (đã sửa)");
+        content.append(body);
+        const mentions = Array.isArray(message.mentions) ? message.mentions : [];
+        if (mentions.includes(currentUsername) && !isSent) item.classList.add("mentions-me");
+    }
+
+    const meta = document.createElement("div");
+    meta.className = "meta";
+    meta.textContent = message.timestamp || "";
+    if (isSent) {
+        const receipt = document.createElement("span");
+        receipt.className = "message-delivery-status";
+        const readers = message.read_by ? Object.values(message.read_by) : [];
+        const deliveredTo = Array.isArray(message.delivered_to) ? message.delivered_to : [];
+        receipt.dataset.readers = JSON.stringify(readers);
+        receipt.dataset.delivered = JSON.stringify(deliveredTo);
+        if (readers.length) {
+            receipt.textContent = currentRoom.startsWith("group_")
+                ? `Đã xem (${readers.length})`
+                : "Đã xem";
+            receipt.classList.add("is-read");
+        } else {
+            receipt.textContent = deliveredTo.length
+                ? currentRoom.startsWith("group_") ? `Đã nhận (${deliveredTo.length})` : "Đã nhận"
+                : "Đã gửi";
+        }
+        meta.append(" · ", receipt);
+    }
+    item.append(content, meta);
+
+    if (message._id && !message.is_deleted) {
+        const reactions = document.createElement("div");
+        reactions.className = "message-reactions";
+        renderMessageReactions(reactions, message.reactions || []);
+        item.append(reactions);
+
+        const moreButton = document.createElement("button");
+        moreButton.type = "button";
+        moreButton.className = "msg-more-button";
+        moreButton.textContent = "⋯";
+        moreButton.setAttribute("aria-label", "Thêm thao tác tin nhắn");
+        moreButton.setAttribute("aria-expanded", "false");
+
+        const actions = document.createElement("div");
+        actions.className = "msg-actions hidden";
+        actions.addEventListener("click", (event) => {
+            if (event.target instanceof Element && event.target.closest(".msg-reaction-toggle")) return;
+            actions.classList.add("hidden");
+            moreButton.setAttribute("aria-expanded", "false");
+        });
+        moreButton.addEventListener("click", () => {
+            const opening = actions.classList.contains("hidden");
+            messagesContainer.querySelectorAll(".msg-actions").forEach((menu) => {
+                menu.classList.add("hidden");
+                menu.parentElement?.querySelector(".msg-more-button")?.setAttribute("aria-expanded", "false");
+            });
+            actions.classList.toggle("hidden", !opening);
+            moreButton.setAttribute("aria-expanded", String(opening));
+        });
+        const reply = document.createElement("button");
+        reply.type = "button";
+        reply.className = "msg-reply-action";
+        reply.textContent = "Trả lời";
+        reply.addEventListener("click", () => setPendingReply(message));
+        actions.append(reply);
+        const pinAction = document.createElement("button");
+        pinAction.type = "button";
+        pinAction.className = "msg-pin-action";
+        pinAction.textContent = message.is_pinned ? "Bỏ ghim" : "📌 Ghim";
+        pinAction.addEventListener("click", () => {
+            if (socket?.readyState !== WebSocket.OPEN) return alert("Đang kết nối lại. Vui lòng thử lại.");
+            const currentlyPinned = document.getElementById(`msg-${message._id}`)?.classList.contains("is-pinned");
+            socket.send(JSON.stringify({
+                type: "pin_message",
+                message_id: message._id,
+                pinned: !currentlyPinned,
+            }));
+        });
+        actions.append(pinAction);
+        if (!message.poll) {
+            const forward = document.createElement("button");
+            forward.type = "button";
+            forward.className = "msg-forward-action";
+            forward.textContent = "↪ Chuyển tiếp";
+            forward.addEventListener("click", () => openForwardModal(message));
+            actions.append(forward);
+        }
+        const reactionToggle = document.createElement("button");
+        reactionToggle.type = "button";
+        reactionToggle.className = "msg-reaction-toggle";
+        reactionToggle.textContent = "☺ Phản ứng";
+        reactionToggle.setAttribute("aria-expanded", "false");
+        actions.append(reactionToggle);
+
+        if (isSent && !textVal.startsWith("/uploads/")) {
+            const edit = document.createElement("button");
+            edit.type = "button";
+            edit.textContent = "Sửa";
+            edit.addEventListener("click", () => editMessage(message._id, message.content || ""));
+            actions.append(edit);
+        }
+        if (isSent) {
+            const remove = document.createElement("button");
+            remove.type = "button";
+            remove.textContent = "Thu hồi";
+            remove.addEventListener("click", () => deleteMessage(message._id));
+            actions.append(remove);
+        }
+        if (!currentRoom.startsWith("group_")) {
+            const remember = document.createElement("button");
+            remember.type = "button";
+            remember.className = "save-memory-action";
+            remember.textContent = "🌱 Lưu kỷ niệm";
+            remember.addEventListener("click", () => openWorld(message));
+            actions.append(remember);
+        }
+        const reactionPicker = document.createElement("div");
+        reactionPicker.className = "msg-reaction-picker hidden";
+        reactionToggle.addEventListener("click", () => {
+            const opening = reactionPicker.classList.contains("hidden");
+            reactionPicker.classList.toggle("hidden", !opening);
+            reactionToggle.setAttribute("aria-expanded", String(opening));
+        });
+        for (const emoji of MESSAGE_REACTION_EMOJIS) {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.textContent = emoji;
+            button.setAttribute("aria-label", `Thả ${emoji}`);
+            button.addEventListener("click", () => sendMessageReaction(message._id, emoji));
+            reactionPicker.append(button);
+        }
+        actions.append(reactionPicker);
+        item.append(actions, moreButton);
+        item.append(moreButton);
+    }
+    messagesContainer.append(item);
+}
+
+function createMessageAudioPlayer(content, media) {
+    content.classList.add("audio-message-content");
+    media.style.display = "none";
+
+    const player = document.createElement("div");
+    player.className = "message-audio-player";
+    player.setAttribute("role", "button");
+    player.setAttribute("tabindex", "0");
+    player.setAttribute("aria-label", "Phát âm thanh");
+
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "message-audio-toggle";
+    toggle.textContent = "▶";
+    toggle.setAttribute("aria-label", "Phát âm thanh");
+
+    const track = document.createElement("div");
+    track.className = "message-audio-track";
+    const fill = document.createElement("span");
+    fill.className = "message-audio-fill";
+    fill.style.width = "0%";
+    const time = document.createElement("span");
+    time.className = "message-audio-time";
+    time.textContent = "0:00";
+    track.append(fill);
+    player.append(toggle, track, time);
+    content.append(player);
+
+    const syncProgress = () => {
+        if (!media.duration || Number.isNaN(media.duration)) {
+            fill.style.width = "0%";
+            time.textContent = "0:00";
+            return;
+        }
+        fill.style.width = `${Math.min(100, Math.max(0, (media.currentTime / media.duration) * 100))}%`;
+        const minutes = Math.floor(media.currentTime / 60);
+        const seconds = Math.floor(media.currentTime % 60);
+        time.textContent = `${minutes}:${String(seconds).padStart(2, "0")}`;
+    };
+
+    const updateToggleState = () => {
+        toggle.textContent = media.paused ? "▶" : "❚❚";
+        player.setAttribute("aria-label", media.paused ? "Phát âm thanh" : "Dừng âm thanh");
+    };
+
+    const togglePlayback = async () => {
+        if (!media.src) return;
+        if (media.paused) {
+            try {
+                await media.play();
+            } catch (error) {
+                console.error("Không thể phát âm thanh:", error);
+            }
+        } else {
+            media.pause();
+        }
+        updateToggleState();
+    };
+
+    toggle.addEventListener("click", (event) => {
+        event.stopPropagation();
+        togglePlayback();
+    });
+    player.addEventListener("click", togglePlayback);
+    player.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            togglePlayback();
+        }
+    });
+    media.addEventListener("loadedmetadata", () => {
+        if (!Number.isNaN(media.duration) && media.duration > 0) {
+            const minutes = Math.floor(media.duration / 60);
+            const seconds = Math.floor(media.duration % 60);
+            time.textContent = `${minutes}:${String(seconds).padStart(2, "0")}`;
+        }
+    });
+    media.addEventListener("timeupdate", syncProgress);
+    media.addEventListener("play", updateToggleState);
+    media.addEventListener("pause", updateToggleState);
+    media.addEventListener("ended", () => {
+        fill.style.width = "0%";
+        time.textContent = "0:00";
+        updateToggleState();
+    });
+    updateToggleState();
+}
+
+const MESSAGE_REACTION_EMOJIS = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
+
+function renderMessageReactions(container, reactions) {
+    container.replaceChildren();
+    for (const reaction of reactions || []) {
+        if (!reaction || !MESSAGE_REACTION_EMOJIS.includes(reaction.emoji) || !reaction.count) continue;
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "message-reaction";
+        const selected = Array.isArray(reaction.users) && reaction.users.includes(currentUsername);
+        if (selected) button.classList.add("selected");
+        button.setAttribute("aria-pressed", String(selected));
+        button.setAttribute("aria-label", `${reaction.emoji}, ${reaction.count} phản ứng`);
+        button.textContent = `${reaction.emoji} ${reaction.count}`;
+        button.addEventListener("click", () => {
+            const messageId = container.closest(".msg")?.id?.replace(/^msg-/, "");
+            if (messageId) sendMessageReaction(messageId, reaction.emoji);
+        });
+        container.append(button);
+    }
+}
+
+function sendMessageReaction(messageId, emoji) {
+    if (socket?.readyState !== WebSocket.OPEN) {
+        alert("Đang kết nối lại. Vui lòng thử thả cảm xúc sau.");
+        return;
+    }
+    socket.send(JSON.stringify({ type: "reaction", message_id: messageId, emoji }));
+}
+
+function showEmptyConversation(title, description, icon) {
+    if (!messagesContainer) return;
+    const emptyState = document.createElement("section");
+    emptyState.className = "chat-thread-empty";
+    const badge = document.createElement("span");
+    badge.className = "chat-thread-empty-icon";
+    badge.setAttribute("aria-hidden", "true");
+    badge.textContent = icon;
+    const heading = document.createElement("h2");
+    heading.textContent = title;
+    const detail = document.createElement("p");
+    detail.textContent = description;
+    emptyState.append(badge, heading, detail);
+    messagesContainer.append(emptyState);
+}
+
+function clearMemorySource() {
+    selectedMemoryMessageId = null;
+    if (worldSourceText) worldSourceText.textContent = "";
+    if (worldSourcePreview) worldSourcePreview.classList.add("hidden");
+}
+
+function addPerspectiveText(container, tagName, className, text) {
+    const element = document.createElement(tagName);
+    if (className) element.className = className;
+    element.textContent = text;
+    container.append(element);
+    return element;
+}
+
+function renderPerspectiveTopics() {
+    if (!perspectiveTopicList) return;
+    perspectiveTopicList.replaceChildren();
+    if (!perspectiveTopics.length) {
+        addPerspectiveText(perspectiveTopicList, "p", "perspective-empty", "Nhóm chưa có chủ đề nào.");
+        perspectiveTopicDetail?.replaceChildren();
+        if (perspectiveTopicDetail) {
+            addPerspectiveText(perspectiveTopicDetail, "p", "perspective-empty", "Tạo tình huống đầu tiên để cả nhóm cùng nhìn từ nhiều phía.");
+        }
+        return;
+    }
+
+    if (!perspectiveTopics.some((topic) => topic.id === selectedPerspectiveTopicId)) {
+        selectedPerspectiveTopicId = perspectiveTopics[0].id;
+    }
+    for (const topic of perspectiveTopics) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = `perspective-topic-item${topic.id === selectedPerspectiveTopicId ? " active" : ""}`;
+        button.addEventListener("click", () => {
+            selectedPerspectiveTopicId = topic.id;
+            renderPerspectiveTopics();
+        });
+        addPerspectiveText(button, "strong", "", topic.title);
+        addPerspectiveText(
+            button,
+            "span",
+            "",
+            topic.status === "revealed"
+                ? "Đã mở gương"
+                : `${topic.submitted_count}/${topic.member_count} người đã gửi`,
+        );
+        perspectiveTopicList.append(button);
+    }
+    renderPerspectiveTopicDetail(
+        perspectiveTopics.find((topic) => topic.id === selectedPerspectiveTopicId),
+    );
+}
+
+function renderPerspectiveTopicDetail(topic) {
+    if (!perspectiveTopicDetail || !topic) return;
+    perspectiveTopicDetail.replaceChildren();
+    addPerspectiveText(perspectiveTopicDetail, "h3", "perspective-detail-title", topic.title);
+    addPerspectiveText(perspectiveTopicDetail, "p", "perspective-situation", topic.situation);
+    addPerspectiveText(
+        perspectiveTopicDetail,
+        "p",
+        "perspective-progress",
+        topic.status === "revealed"
+            ? "Mọi người đã gửi xong — các góc nhìn được mở cùng lúc."
+            : `${topic.submitted_count}/${topic.member_count} thành viên đã gửi. Nội dung của người khác vẫn được giữ kín.`,
+    );
+
+    if (topic.status !== "revealed") {
+        const role = topic.own_role;
+        if (role) {
+            const roleCard = document.createElement("section");
+            roleCard.className = "perspective-role-card";
+            addPerspectiveText(roleCard, "strong", "", `Vai của bạn: ${role.name}`);
+            addPerspectiveText(roleCard, "p", "", role.prompt);
+            perspectiveTopicDetail.append(roleCard);
+        }
+        const form = document.createElement("form");
+        form.className = "perspective-response-form";
+        const directionLabel = addPerspectiveText(form, "label", "", "Hướng nhìn nổi bật (không bắt buộc)");
+        const directionInput = document.createElement("input");
+        directionInput.name = "direction";
+        directionInput.maxLength = 100;
+        directionInput.placeholder = "Ví dụ: ưu tiên việc học, tìm phương án dung hòa...";
+        directionInput.value = topic.own_response?.direction || "";
+        directionLabel.htmlFor = "perspective-response-direction";
+        directionInput.id = "perspective-response-direction";
+        const answerLabel = addPerspectiveText(form, "label", "", "Suy nghĩ trong vai được giao");
+        const answerInput = document.createElement("textarea");
+        answerInput.name = "answer";
+        answerInput.maxLength = 2000;
+        answerInput.rows = 4;
+        answerInput.required = true;
+        answerInput.placeholder = "Bạn sẽ cảm thấy, ưu tiên hoặc khuyên điều gì trong vai này?";
+        answerInput.value = topic.own_response?.answer || "";
+        answerLabel.htmlFor = "perspective-response-answer";
+        answerInput.id = "perspective-response-answer";
+        const assumptionLabel = addPerspectiveText(form, "label", "", "Giả định hoặc rủi ro có thể bị bỏ sót (không bắt buộc)");
+        const assumptionInput = document.createElement("textarea");
+        assumptionInput.name = "assumption";
+        assumptionInput.maxLength = 500;
+        assumptionInput.rows = 2;
+        assumptionInput.placeholder = "Một điều người gửi có thể chưa cân nhắc...";
+        assumptionInput.value = topic.own_response?.assumption || "";
+        assumptionLabel.htmlFor = "perspective-response-assumption";
+        assumptionInput.id = "perspective-response-assumption";
+        const submit = document.createElement("button");
+        submit.type = "submit";
+        submit.className = "btn-telegram";
+        submit.textContent = topic.own_submitted ? "Cập nhật câu trả lời kín" : "Gửi câu trả lời kín";
+        form.append(directionInput, answerInput, assumptionInput, submit);
+        if (topic.own_submitted) {
+            addPerspectiveText(form, "p", "perspective-private-note", "Chỉ bạn thấy câu trả lời này cho đến khi tất cả thành viên gửi.");
+        }
+        form.addEventListener("submit", async (event) => {
+            event.preventDefault();
+            const groupId = currentRoom;
+            submit.disabled = true;
+            if (perspectiveFeedback) {
+                perspectiveFeedback.textContent = "Đang gửi câu trả lời...";
+                perspectiveFeedback.classList.remove("error");
+            }
+            try {
+                await apiFetch(
+                    `/groups/${encodeURIComponent(groupId)}/perspective-topics/${encodeURIComponent(topic.id)}/responses`,
+                    {
+                        method: "POST",
+                        body: JSON.stringify({
+                            direction: directionInput.value.trim(),
+                            answer: answerInput.value.trim(),
+                            assumption: assumptionInput.value.trim(),
+                        }),
+                    },
+                );
+                if (groupId !== currentRoom) return;
+                await refreshPerspectiveTopics();
+                if (perspectiveFeedback) {
+                    perspectiveFeedback.textContent = "Đã lưu riêng câu trả lời của bạn.";
+                }
+            } catch (error) {
+                if (perspectiveFeedback) {
+                    perspectiveFeedback.textContent = error.message || "Không thể gửi câu trả lời.";
+                    perspectiveFeedback.classList.add("error");
+                }
+            } finally {
+                submit.disabled = false;
+            }
+        });
+        perspectiveTopicDetail.append(form);
+        return;
+    }
+
+    const initialThought = document.createElement("section");
+    initialThought.className = "perspective-initial-thought";
+    addPerspectiveText(initialThought, "h4", "", `Suy nghĩ ban đầu của ${topic.creator}`);
+    addPerspectiveText(initialThought, "p", "", topic.initial_thought);
+    perspectiveTopicDetail.append(initialThought);
+
+    const map = topic.map || { common_words: [], directions: [] };
+    const mapSection = document.createElement("section");
+    mapSection.className = "perspective-map";
+    addPerspectiveText(mapSection, "h4", "", "Bản đồ thấu hiểu");
+    addPerspectiveText(
+        mapSection,
+        "p",
+        "perspective-map-note",
+        "Tổng hợp minh bạch từ cụm từ lặp lại và hướng nhìn do thành viên tự ghi — không dùng AI hay đưa ra lời khuyên.",
+    );
+    const commonWords = map.common_words || [];
+    addPerspectiveText(
+        mapSection,
+        "h5",
+        "",
+        commonWords.length ? "Điểm chung được nhắc đến" : "Chưa có từ khóa trùng lặp rõ ràng",
+    );
+    if (commonWords.length) {
+        addPerspectiveText(mapSection, "p", "perspective-tags", commonWords.map((item) => item.word).join(" · "));
+    }
+    const directions = map.directions || [];
+    const sharedDirections = directions.filter((item) => item.roles.length > 1);
+    const differingDirections = directions.filter((item) => item.roles.length === 1);
+    addPerspectiveText(mapSection, "h5", "", "Hướng nhìn trùng nhau");
+    addPerspectiveText(
+        mapSection,
+        "p",
+        "perspective-map-line",
+        sharedDirections.length
+            ? sharedDirections.map((item) => `${item.label} (${item.roles.join(", ")})`).join(" · ")
+            : "Chưa có hướng nhìn nào được ghi giống nhau.",
+    );
+    addPerspectiveText(mapSection, "h5", "", "Những hướng nhìn khác nhau");
+    addPerspectiveText(
+        mapSection,
+        "p",
+        "perspective-map-line",
+        differingDirections.length
+            ? differingDirections.map((item) => `${item.label} — ${item.roles[0]}`).join(" · ")
+            : "Không có hướng nhìn khác biệt được ghi nhận.",
+    );
+    const perspectives = topic.perspectives || [];
+    const assumptions = perspectives.filter((item) => item.assumption);
+    addPerspectiveText(mapSection, "h5", "", "Giả định và rủi ro nhóm bổ sung");
+    if (assumptions.length) {
+        const assumptionList = document.createElement("ul");
+        for (const item of assumptions) {
+            addPerspectiveText(assumptionList, "li", "", `${item.role}: ${item.assumption}`);
+        }
+        mapSection.append(assumptionList);
+    } else {
+        addPerspectiveText(mapSection, "p", "perspective-map-line", "Nhóm chưa ghi giả định hoặc rủi ro bổ sung.");
+    }
+    perspectiveTopicDetail.append(mapSection);
+
+    const perspectivesSection = document.createElement("section");
+    perspectivesSection.className = "perspective-revealed-list";
+    addPerspectiveText(perspectivesSection, "h4", "", "Các góc nhìn của nhóm");
+    for (const item of perspectives) {
+        const card = document.createElement("article");
+        card.className = "perspective-answer-card";
+        addPerspectiveText(card, "h5", "", `${item.role} · ${item.username}`);
+        addPerspectiveText(card, "p", "", item.answer);
+        perspectivesSection.append(card);
+    }
+    perspectiveTopicDetail.append(perspectivesSection);
+}
+
+async function openPerspectiveModal() {
+    if (!currentRoom.startsWith("group_") || !perspectiveModal) return;
+    perspectiveModal.classList.remove("hidden");
+    if (perspectiveCreateForm) perspectiveCreateForm.classList.add("hidden");
+    if (perspectiveFeedback) {
+        perspectiveFeedback.textContent = "";
+        perspectiveFeedback.classList.remove("error");
+    }
+    await refreshPerspectiveTopics();
+    if (!perspectiveRefreshTimer) {
+        perspectiveRefreshTimer = setInterval(() => {
+            if (perspectiveModal && !perspectiveModal.classList.contains("hidden")) {
+                refreshPerspectiveTopics();
+            }
+        }, 5000);
+    }
+}
+
+async function refreshPerspectiveTopics() {
+    const groupId = currentRoom;
+    if (!groupId.startsWith("group_")) return;
+    try {
+        const topics = await apiFetch(`/groups/${encodeURIComponent(groupId)}/perspective-topics`);
+        if (groupId !== currentRoom || !perspectiveModal || perspectiveModal.classList.contains("hidden")) return;
+        perspectiveTopics = topics;
+        renderPerspectiveTopics();
+        if (perspectiveFeedback?.classList.contains("error")) {
+            perspectiveFeedback.textContent = "";
+            perspectiveFeedback.classList.remove("error");
+        }
+    } catch (error) {
+        if (groupId !== currentRoom) return;
+        console.error("Không thể tải các chủ đề đổi góc nhìn:", error);
+        if (perspectiveFeedback) {
+            perspectiveFeedback.textContent = error.message || "Không thể tải các chủ đề đổi góc nhìn.";
+            perspectiveFeedback.classList.add("error");
+        }
+    }
+}
+
+async function openWorld(message = null) {
+    if (!currentTargetUser) return;
+    stopSharedPetRefresh();
+    if (worldMemoryForm) worldMemoryForm.reset();
+    if (worldFeedback) {
+        worldFeedback.textContent = "";
+        worldFeedback.classList.remove("error");
+    }
+    clearMemorySource();
+    if (message?._id) {
+        selectedMemoryMessageId = message._id;
+        if (worldSourceText) worldSourceText.textContent = message.content || "";
+        if (worldSourcePreview) worldSourcePreview.classList.remove("hidden");
+    }
+    if (worldModal) worldModal.classList.remove("hidden");
+    await refreshWorld();
+    stopSharedPetRefresh();
+    sharedPetRefreshTimer = window.setInterval(refreshSharedPet, 60000);
+}
+
+async function refreshWorld() {
+    const targetUser = currentTargetUser;
+    if (!targetUser || !worldFeedback) return;
+    worldFeedback.textContent = "Đang tải thế giới...";
+    worldFeedback.classList.remove("error");
+    try {
+        const timezoneOffset = new Date().getTimezoneOffset();
+        const data = await apiFetch(
+            `/world/${encodeURIComponent(targetUser)}?timezone_offset_minutes=${timezoneOffset}`,
+        );
+        if (targetUser !== currentTargetUser) return;
+        document.getElementById("world-title").textContent = `${currentUsername} & ${targetUser}`;
+        document.getElementById("world-landmark").textContent = data.world.landmark;
+        document.getElementById("world-description").textContent = data.world.description;
+        document.getElementById("world-stage-name").textContent = data.world.name;
+        document.getElementById("world-stage-level").textContent = `Cấp ${data.world.level}`;
+        const progressFill = document.getElementById("world-progress-fill");
+        progressFill.style.width = `${Math.max(0, Math.min(100, data.world.progress))}%`;
+        document.querySelector(".world-progress-track").setAttribute("aria-valuenow", data.world.progress);
+        document.querySelector(".world-progress-track").setAttribute("aria-valuemin", "0");
+        document.querySelector(".world-progress-track").setAttribute("aria-valuemax", "100");
+        document.getElementById("world-progress-label").textContent = data.world.next_threshold === null ?
+            "Thế giới đã đạt cấp cao nhất hiện tại." :
+            `Thêm ${data.world.next_threshold - data.world.score} điểm chung để mở cột mốc tiếp theo.`;
+        document.getElementById("world-message-count").textContent = data.stats.messages;
+        document.getElementById("world-game-count").textContent = data.stats.games;
+        document.getElementById("world-memory-count").textContent = data.stats.memories;
+        renderSharedPet(data.pet);
+        renderWorldMemories(data.memories, data.memories_truncated);
+        worldFeedback.textContent = "";
+    } catch (error) {
+        if (targetUser !== currentTargetUser) return;
+        worldFeedback.textContent = error.message || "Không thể tải thế giới chung.";
+        worldFeedback.classList.add("error");
+    }
+}
+
+function stopSharedPetRefresh() {
+    if (sharedPetRefreshTimer) window.clearInterval(sharedPetRefreshTimer);
+    sharedPetRefreshTimer = null;
+}
+
+async function refreshSharedPet() {
+    const targetUser = currentTargetUser;
+    if (!targetUser || !worldModal || worldModal.classList.contains("hidden")) return;
+    try {
+        const timezoneOffset = new Date().getTimezoneOffset();
+        const data = await apiFetch(
+            `/world/${encodeURIComponent(targetUser)}/pet?timezone_offset_minutes=${timezoneOffset}`,
+        );
+        if (targetUser === currentTargetUser) renderSharedPet(data.pet);
+    } catch (error) {
+        console.error("Không thể cập nhật nhu cầu của thú cưng:", error);
+    }
+}
+
+function renderSharedPet(pet) {
+    if (!sharedPetCard || !sharedPetCreateForm) return;
+    sharedPetCard.replaceChildren();
+    sharedPetCreateForm.classList.toggle("hidden", Boolean(pet));
+
+    if (!pet) {
+        const empty = document.createElement("p");
+        empty.className = "shared-pet-empty";
+        empty.textContent = "Chưa có bé nào ở đây. Hai bạn cùng nhận nuôi một sinh vật nhỏ nhé!";
+        sharedPetCard.append(empty);
+        return;
+    }
+
+    const hero = document.createElement("div");
+    hero.className = "shared-pet-hero";
+    const stage = document.createElement("div");
+    stage.className = `shared-pet-stage ${pet.activity || "curious"}`;
+    stage.setAttribute("role", "img");
+    stage.setAttribute("aria-label", `${pet.name} ${pet.activity === "sleeping" ? "đang ngủ" : "đang hoạt động"}`);
+    const avatar = document.createElement("span");
+    avatar.className = "shared-pet-avatar";
+    avatar.textContent = pet.emoji;
+    avatar.setAttribute("aria-hidden", "true");
+    stage.append(avatar);
+    const details = document.createElement("div");
+    details.className = "shared-pet-details";
+    const name = document.createElement("h4");
+    name.textContent = pet.name;
+    const species = document.createElement("p");
+    const activityLabels = {
+        sleeping: "đang ngủ",
+        playful: "tỉnh táo và muốn chơi",
+        resting: "đang nghỉ ngơi",
+        curious: "đang tò mò khám phá",
+    };
+    species.textContent = `${pet.species_label} · Cấp ${pet.level} · ${activityLabels[pet.activity] || activityLabels.curious}`;
+    details.append(name, species);
+    hero.append(stage, details);
+
+    const progressTrack = document.createElement("div");
+    progressTrack.className = "shared-pet-progress";
+    progressTrack.setAttribute("role", "progressbar");
+    progressTrack.setAttribute("aria-label", `Kinh nghiệm của ${pet.name}`);
+    progressTrack.setAttribute("aria-valuenow", String(pet.experience_in_level));
+    progressTrack.setAttribute("aria-valuemin", "0");
+    progressTrack.setAttribute("aria-valuemax", "50");
+    const progressFill = document.createElement("span");
+    progressFill.style.width = `${pet.experience_in_level * 2}%`;
+    progressTrack.append(progressFill);
+
+    const stats = document.createElement("p");
+    stats.className = "shared-pet-stats";
+    stats.textContent = `💚 Thân thiết ${pet.affection} · ✨ ${pet.experience} kinh nghiệm · 🤝 ${pet.interactions} lần cùng chăm`;
+
+    const needs = document.createElement("div");
+    needs.className = "shared-pet-needs";
+    const needLabels = [
+        ["hunger", "🍲 No bụng"],
+        ["energy", "⚡ Năng lượng"],
+        ["happiness", "😊 Vui vẻ"],
+        ["cleanliness", "🫧 Sạch sẽ"],
+    ];
+    for (const [key, label] of needLabels) {
+        const row = document.createElement("div");
+        row.className = "shared-pet-need";
+        const heading = document.createElement("div");
+        heading.className = "shared-pet-need-heading";
+        const title = document.createElement("span");
+        title.textContent = label;
+        const value = Math.max(0, Math.min(100, Number(pet.needs?.[key] ?? 0)));
+        const percentage = document.createElement("span");
+        percentage.textContent = `${Math.round(value)}%`;
+        heading.append(title, percentage);
+        const track = document.createElement("div");
+        track.className = "shared-pet-need-track";
+        track.setAttribute("role", "progressbar");
+        track.setAttribute("aria-label", label);
+        track.setAttribute("aria-valuenow", String(Math.round(value)));
+        track.setAttribute("aria-valuemin", "0");
+        track.setAttribute("aria-valuemax", "100");
+        const fill = document.createElement("span");
+        fill.style.width = `${value}%`;
+        if (value < 30) fill.classList.add("low");
+        track.append(fill);
+        row.append(heading, track);
+        needs.append(row);
+    }
+
+    const mood = document.createElement("p");
+    mood.className = "shared-pet-mood";
+    mood.textContent = pet.mood || `${pet.name} đang tò mò khám phá.`;
+
+    const actions = document.createElement("div");
+    actions.className = "shared-pet-actions";
+    for (const [action, label] of [
+        ["feed", "🍓 Cho ăn"],
+        ["play", "🎾 Chơi"],
+        ["pet", "🫳 Vuốt ve"],
+        ["groom", "🪮 Chải lông"],
+    ]) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "shared-pet-action";
+        button.dataset.petAction = action;
+        button.textContent = label;
+        if (pet.sleeping && action !== "pet") {
+            button.disabled = true;
+            button.title = "Bé đang ngủ; để bé nghỉ nhé.";
+        }
+        actions.append(button);
+    }
+    sharedPetCard.append(hero, progressTrack, needs, stats, mood, actions);
+}
+
+async function interactWithSharedPet(action) {
+    const targetUser = currentTargetUser;
+    if (!targetUser) return;
+    const actionButtons = sharedPetCard?.querySelectorAll("[data-pet-action]");
+    actionButtons?.forEach((button) => { button.disabled = true; });
+    if (worldFeedback) {
+        worldFeedback.textContent = "Đang chăm bé...";
+        worldFeedback.classList.remove("error");
+    }
+    try {
+        const result = await apiFetch(`/world/${encodeURIComponent(targetUser)}/pet/actions`, {
+            method: "POST",
+            body: JSON.stringify({
+                action,
+                timezone_offset_minutes: new Date().getTimezoneOffset(),
+            }),
+        });
+        if (targetUser !== currentTargetUser) return;
+        renderSharedPet(result.pet);
+        if (worldFeedback) worldFeedback.textContent = result.message;
+    } catch (error) {
+        if (targetUser !== currentTargetUser) return;
+        if (worldFeedback) {
+            worldFeedback.textContent = error.message || "Không thể chăm thú cưng lúc này.";
+            worldFeedback.classList.add("error");
+        }
+        actionButtons?.forEach((button) => { button.disabled = false; });
+    }
+}
+
+if (sharedPetCard) {
+    sharedPetCard.addEventListener("click", (event) => {
+        const button = event.target.closest("[data-pet-action]");
+        if (button && sharedPetCard.contains(button)) interactWithSharedPet(button.dataset.petAction);
+    });
+}
+
+if (sharedPetCreateForm) {
+    sharedPetCreateForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const targetUser = currentTargetUser;
+        if (!targetUser) return;
+        const createButton = document.getElementById("shared-pet-create-btn");
+        createButton.disabled = true;
+        if (worldFeedback) {
+            worldFeedback.textContent = "Đang chuẩn bị chỗ ở cho bé...";
+            worldFeedback.classList.remove("error");
+        }
+        try {
+            const result = await apiFetch(`/world/${encodeURIComponent(targetUser)}/pet`, {
+                method: "POST",
+                body: JSON.stringify({
+                    name: sharedPetName.value.trim(),
+                    species: sharedPetSpecies.value,
+                    timezone_offset_minutes: new Date().getTimezoneOffset(),
+                }),
+            });
+            if (targetUser !== currentTargetUser) return;
+            renderSharedPet(result.pet);
+            if (worldFeedback) worldFeedback.textContent = `Chào mừng ${result.pet.name} đến với hai bạn!`;
+        } catch (error) {
+            if (targetUser === currentTargetUser && worldFeedback) {
+                worldFeedback.textContent = error.message || "Không thể nhận nuôi thú cưng.";
+                worldFeedback.classList.add("error");
+            }
+        } finally {
+            createButton.disabled = false;
+        }
+    });
+}
+
+function renderWorldMemories(memories, truncated) {
+    if (!worldMemories) return;
+    worldMemories.replaceChildren();
+    if (!memories.length) {
+        const empty = document.createElement("p");
+        empty.className = "world-empty-memories";
+        empty.textContent = "Chưa có kỷ niệm nào. Hãy lưu điều đầu tiên mà hai bạn muốn nhớ!";
+        worldMemories.append(empty);
+        return;
+    }
+    for (const memory of memories) {
+        const card = document.createElement("article");
+        card.className = "world-memory-card";
+        const title = document.createElement("h4");
+        title.textContent = memory.title;
+        card.append(title);
+        if (memory.note) {
+            const note = document.createElement("p");
+            note.textContent = memory.note;
+            card.append(note);
+        }
+        if (memory.source_excerpt) {
+            const excerpt = document.createElement("blockquote");
+            excerpt.textContent = `“${memory.source_excerpt}”`;
+            card.append(excerpt);
+        }
+        const meta = document.createElement("div");
+        meta.className = "world-memory-meta";
+        const date = memory.created_at ? new Date(memory.created_at) : null;
+        const dateLabel = date && !Number.isNaN(date.valueOf()) ?
+            date.toLocaleString("vi-VN", { dateStyle: "medium", timeStyle: "short" }) : "";
+        meta.textContent = `${memory.created_by}${dateLabel ? ` · ${dateLabel}` : ""}`;
+        card.append(meta);
+        if (memory.created_by === currentUsername) {
+            const remove = document.createElement("button");
+            remove.type = "button";
+            remove.className = "world-memory-delete";
+            remove.textContent = "Xóa";
+            remove.addEventListener("click", () => deleteWorldMemory(memory.id));
+            card.append(remove);
+        }
+        worldMemories.append(card);
+    }
+    if (truncated) {
+        const notice = document.createElement("p");
+        notice.className = "world-empty-memories";
+        notice.textContent = "Đang hiển thị 50 kỷ niệm gần nhất.";
+        worldMemories.append(notice);
+    }
+}
+
+if (worldOpenButton) worldOpenButton.addEventListener("click", () => openWorld());
+if (perspectiveOpenButton) perspectiveOpenButton.addEventListener("click", openPerspectiveModal);
+const perspectiveCloseButton = document.getElementById("perspective-close-btn");
+const perspectiveNewTopicButton = document.getElementById("perspective-new-topic-btn");
+const perspectiveCancelCreateButton = document.getElementById("perspective-cancel-create-btn");
+if (perspectiveCloseButton) {
+    perspectiveCloseButton.addEventListener("click", () => {
+        perspectiveModal.classList.add("hidden");
+        if (perspectiveRefreshTimer) clearInterval(perspectiveRefreshTimer);
+        perspectiveRefreshTimer = null;
+    });
+}
+if (perspectiveModal) {
+    perspectiveModal.addEventListener("click", (event) => {
+        if (event.target === perspectiveModal) {
+            perspectiveModal.classList.add("hidden");
+            if (perspectiveRefreshTimer) clearInterval(perspectiveRefreshTimer);
+            perspectiveRefreshTimer = null;
+        }
+    });
+}
+if (perspectiveNewTopicButton && perspectiveCreateForm) {
+    perspectiveNewTopicButton.addEventListener("click", () => {
+        perspectiveCreateForm.reset();
+        perspectiveCreateForm.classList.remove("hidden");
+        perspectiveTopicTitle?.focus();
+    });
+}
+if (perspectiveCancelCreateButton && perspectiveCreateForm) {
+    perspectiveCancelCreateButton.addEventListener("click", () => {
+        perspectiveCreateForm.classList.add("hidden");
+    });
+}
+if (perspectiveCreateForm) {
+    perspectiveCreateForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const groupId = currentRoom;
+        const submitButton = perspectiveCreateForm.querySelector('button[type="submit"]');
+        submitButton.disabled = true;
+        if (perspectiveFeedback) {
+            perspectiveFeedback.textContent = "Đang tạo chủ đề...";
+            perspectiveFeedback.classList.remove("error");
+        }
+        try {
+            const topic = await apiFetch(`/groups/${encodeURIComponent(groupId)}/perspective-topics`, {
+                method: "POST",
+                body: JSON.stringify({
+                    title: perspectiveTopicTitle.value.trim(),
+                    situation: perspectiveTopicSituation.value.trim(),
+                    initial_thought: perspectiveTopicThought.value.trim(),
+                }),
+            });
+            if (groupId !== currentRoom) return;
+            selectedPerspectiveTopicId = topic.id;
+            perspectiveCreateForm.reset();
+            perspectiveCreateForm.classList.add("hidden");
+            await refreshPerspectiveTopics();
+            if (perspectiveFeedback) perspectiveFeedback.textContent = "Chủ đề đã tạo. Mỗi thành viên sẽ thấy vai được giao cho mình.";
+        } catch (error) {
+            if (perspectiveFeedback) {
+                perspectiveFeedback.textContent = error.message || "Không thể tạo chủ đề.";
+                perspectiveFeedback.classList.add("error");
+            }
+        } finally {
+            submitButton.disabled = false;
+        }
+    });
+}
+const worldCloseBtn = document.getElementById("world-close-btn");
+if (worldCloseBtn) {
+    worldCloseBtn.addEventListener("click", () => {
+        if (worldModal) worldModal.classList.add("hidden");
+        stopSharedPetRefresh();
+    });
+}
+if (worldModal) {
+    worldModal.addEventListener("click", (event) => {
+        if (event.target === worldModal) {
+            worldModal.classList.add("hidden");
+            stopSharedPetRefresh();
+        }
+    });
+}
+const clearSourceBtn = document.getElementById("world-clear-source-btn");
+if (clearSourceBtn) clearSourceBtn.addEventListener("click", clearMemorySource);
+
+if (worldMemoryForm) {
+    worldMemoryForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const targetUser = currentTargetUser;
+        const saveButton = document.getElementById("world-memory-save-btn");
+        const payload = {
+            title: worldMemoryTitle.value.trim(),
+            note: worldMemoryNote.value.trim(),
+            message_id: selectedMemoryMessageId,
+        };
+        if (saveButton) saveButton.disabled = true;
+        if (worldFeedback) {
+            worldFeedback.textContent = "Đang lưu kỷ niệm...";
+            worldFeedback.classList.remove("error");
+        }
+        try {
+            await apiFetch(`/world/${encodeURIComponent(targetUser)}/memories`, {
+                method: "POST",
+                body: JSON.stringify(payload),
+            });
+            if (targetUser !== currentTargetUser) return;
+            worldMemoryForm.reset();
+            clearMemorySource();
+            if (worldFeedback) worldFeedback.textContent = "Đã lưu kỷ niệm vào thế giới chung.";
+            await refreshWorld();
+        } catch (error) {
+            if (worldFeedback) {
+                worldFeedback.textContent = error.message || "Không thể lưu kỷ niệm.";
+                worldFeedback.classList.add("error");
+            }
+        } finally {
+            if (saveButton) saveButton.disabled = false;
+        }
+    });
+}
+
+async function deleteWorldMemory(memoryId) {
+    if (!confirm("Xóa kỷ niệm này khỏi thế giới chung?")) return;
+    try {
+        await apiFetch(`/world/${encodeURIComponent(currentTargetUser)}/memories/${encodeURIComponent(memoryId)}`, {
+            method: "DELETE",
+        });
+        await refreshWorld();
+    } catch (error) {
+        if (worldFeedback) {
+            worldFeedback.textContent = error.message || "Không thể xóa kỷ niệm.";
+            worldFeedback.classList.add("error");
+        }
+    }
+}
+
+function editMessage(messageId, oldContent) {
+    const newContent = prompt("Nhập nội dung mới:", oldContent.replace(/ \(đã sửa\)$/, ""));
+    if (!newContent?.trim() || newContent.trim() === oldContent.replace(/ \(đã sửa\)$/, "")) return;
+    if (socket?.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({
+            type: "edit_message",
+            message_id: messageId,
+            new_content: newContent.trim(),
+        }));
+    }
+}
+
+function deleteMessage(messageId) {
+    if (confirm("Thu hồi tin nhắn này?") && socket?.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: "delete_message", message_id: messageId }));
+    }
+}
+
+function setPendingReply(message) {
+    pendingReply = {
+        id: message._id,
+        sender: message.sender || "Tin nhắn",
+        content: message.is_deleted
+            ? "Tin nhắn đã được thu hồi"
+            : message.content?.startsWith("/uploads/")
+                ? "Tệp đính kèm"
+                : (message.content || "").slice(0, 240),
+    };
+    if (replyComposerSender) replyComposerSender.textContent = `Đang trả lời ${pendingReply.sender}`;
+    if (replyComposerText) replyComposerText.textContent = pendingReply.content || "Tệp đính kèm";
+    replyComposerPreview?.classList.remove("hidden");
+    messageInput?.focus();
+}
+
+function clearPendingReply() {
+    pendingReply = null;
+    replyComposerPreview?.classList.add("hidden");
+}
+
+function scrollToBottom() {
+    if (messagesContainer) messagesContainer.scrollTop = messagesContainer.scrollHeight;
+}
+
+function sendMessage() {
+    if (!currentRoom) return alert("Vui lòng chọn một người để nhắn tin.");
+    const content = messageInput.value.trim();
+    if (!content) return;
+    if (content.length > 2000) return alert("Tin nhắn không được dài quá 2000 ký tự.");
+    if (socket?.readyState !== WebSocket.OPEN) return alert("Đang kết nối lại. Vui lòng thử gửi lại.");
+    socket.send(JSON.stringify({
+        type: "chat",
+        content,
+        ...(pendingReply ? { reply_to: pendingReply.id } : {}),
+    }));
+    messageInput.value = "";
+    clearPendingReply();
+}
+
+function openMessageSearch() {
+    if (!currentRoom) {
+        alert("Hãy chọn một cuộc trò chuyện trước khi tìm tin nhắn.");
+        return;
+    }
+    if (messageSearchModal) messageSearchModal.classList.remove("hidden");
+    messageSearchQuery?.focus();
+    if (messageSearchStatus) messageSearchStatus.textContent = "";
+    messageSearchResults?.replaceChildren();
+}
+
+if (messageSearchOpenButton) messageSearchOpenButton.addEventListener("click", openMessageSearch);
+const messageSearchCloseButton = document.getElementById("message-search-close-btn");
+if (messageSearchCloseButton) {
+    messageSearchCloseButton.addEventListener("click", () => messageSearchModal?.classList.add("hidden"));
+}
+if (messageSearchModal) {
+    messageSearchModal.addEventListener("click", (event) => {
+        if (event.target === messageSearchModal) messageSearchModal.classList.add("hidden");
+    });
+}
+if (messageSearchForm) {
+    messageSearchForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const room = currentRoom;
+        const query = messageSearchQuery.value.trim();
+        if (query.length < 2) return;
+        const params = new URLSearchParams({ q: query });
+        if (messageSearchSender.value.trim()) params.set("sender", messageSearchSender.value.trim());
+        if (messageSearchFrom.value) params.set("date_from", messageSearchFrom.value);
+        if (messageSearchTo.value) params.set("date_to", messageSearchTo.value);
+        if (messageSearchStatus) messageSearchStatus.textContent = "Đang tìm...";
+        messageSearchResults?.replaceChildren();
+        try {
+            const results = await apiFetch(`/messages/${encodeURIComponent(room)}/search?${params}`);
+            if (room !== currentRoom) return;
+            if (messageSearchStatus) {
+                messageSearchStatus.textContent = results.length
+                    ? `Tìm thấy ${results.length}${results.length === 50 ? " tin nhắn (tối đa 50 kết quả)" : " tin nhắn"}.`
+                    : "Không tìm thấy tin nhắn phù hợp.";
+            }
+            for (const result of results) {
+                const button = document.createElement("button");
+                button.type = "button";
+                button.className = "message-search-result";
+                const sender = document.createElement("strong");
+                sender.textContent = result.sender || "Thành viên";
+                const text = document.createElement("span");
+                text.textContent = result.content || "";
+                const time = document.createElement("small");
+                const date = result.created_at ? new Date(result.created_at) : null;
+                time.textContent = `${result.timestamp || ""}${date && !Number.isNaN(date.valueOf())
+                    ? ` · ${date.toLocaleDateString("vi-VN")}` : ""}`;
+                button.append(sender, text, time);
+                button.addEventListener("click", () => {
+                    if (!document.getElementById(`msg-${result._id}`)) renderMessage(result);
+                    const message = document.getElementById(`msg-${result._id}`);
+                    message?.scrollIntoView({ behavior: "smooth", block: "center" });
+                    message?.classList.add("message-reply-target");
+                    setTimeout(() => message?.classList.remove("message-reply-target"), 1400);
+                    messageSearchModal.classList.add("hidden");
+                });
+                messageSearchResults.append(button);
+            }
+        } catch (error) {
+            if (messageSearchStatus) messageSearchStatus.textContent = error.message || "Không thể tìm tin nhắn.";
+        }
+    });
+}
+if (replyComposerCancel) replyComposerCancel.addEventListener("click", clearPendingReply);
+
+
+// ===== Bình chọn, chuyển tiếp, nhắc tên (@mention) =====
+function appendTextWithMentions(container, text) {
+    const pattern = /(?<![A-Za-z0-9_.-])@([A-Za-z0-9_.-]{3,30})/g;
+    let lastIndex = 0;
+    for (const match of String(text || "").matchAll(pattern)) {
+        if (match.index > lastIndex) container.append(text.slice(lastIndex, match.index));
+        const mention = document.createElement("span");
+        const name = match[1].replace(/[.-]+$/, "");
+        mention.className = `mention${name === currentUsername ? " mention-me" : ""}`;
+        mention.textContent = `@${name}`;
+        container.append(mention);
+        lastIndex = match.index + 1 + name.length;
+    }
+    if (lastIndex < text.length) container.append(text.slice(lastIndex));
+}
+
+function renderPollCard(card, messageId, poll) {
+    card.replaceChildren();
+    const question = document.createElement("strong");
+    question.className = "poll-question";
+    question.textContent = `📊 ${poll.question || "Bình chọn"}`;
+    card.append(question);
+    const total = poll.total_votes || 0;
+    const myVote = poll.votes ? poll.votes[currentUsername] : null;
+    for (const option of poll.options || []) {
+        const percent = total ? Math.round((option.votes / total) * 100) : 0;
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = `poll-option${myVote === option.id ? " selected" : ""}`;
+        button.disabled = Boolean(poll.closed);
+        button.setAttribute("aria-pressed", String(myVote === option.id));
+        const fill = document.createElement("span");
+        fill.className = "poll-option-fill";
+        fill.style.width = `${percent}%`;
+        const label = document.createElement("span");
+        label.className = "poll-option-label";
+        label.textContent = `${myVote === option.id ? "✓ " : ""}${option.text}`;
+        const stats = document.createElement("span");
+        stats.className = "poll-option-stats";
+        stats.textContent = `${percent}% · ${option.votes} phiếu`;
+        button.append(fill, label, stats);
+        button.addEventListener("click", async () => {
+            try {
+                const result = await apiFetch(
+                    `/messages/${encodeURIComponent(currentRoom)}/polls/${encodeURIComponent(messageId)}/vote`,
+                    { method: "POST", body: JSON.stringify({ option_id: option.id }) },
+                );
+                if (result.poll) renderPollCard(card, messageId, result.poll);
+            } catch (error) {
+                alert(error.message || "Không thể bỏ phiếu.");
+            }
+        });
+        card.append(button);
+    }
+    const footer = document.createElement("div");
+    footer.className = "poll-footer";
+    const summary = document.createElement("span");
+    summary.textContent = poll.closed
+        ? `Đã đóng · ${total} phiếu`
+        : `${total} phiếu · bấm để ${myVote ? "đổi phiếu" : "bỏ phiếu"}`;
+    footer.append(summary);
+    if (!poll.closed && poll.created_by === currentUsername) {
+        const close = document.createElement("button");
+        close.type = "button";
+        close.className = "poll-close-btn";
+        close.textContent = "Đóng bình chọn";
+        close.addEventListener("click", async () => {
+            try {
+                const result = await apiFetch(
+                    `/messages/${encodeURIComponent(currentRoom)}/polls/${encodeURIComponent(messageId)}/close`,
+                    { method: "POST" },
+                );
+                if (result.poll) renderPollCard(card, messageId, result.poll);
+            } catch (error) {
+                alert(error.message || "Không thể đóng bình chọn.");
+            }
+        });
+        footer.append(close);
+    }
+    card.append(footer);
+}
+
+function openPollModal() {
+    if (!currentRoom) return alert("Vui lòng chọn một cuộc trò chuyện trước.");
+    pollModal?.classList.remove("hidden");
+    pollQuestionInput?.focus();
+}
+
+function closePollModal() {
+    pollModal?.classList.add("hidden");
+    pollForm?.reset();
+    if (pollOptionsInputs) {
+        pollOptionsInputs.querySelectorAll(".poll-option-input").forEach((input, index) => {
+            if (index >= 2) input.remove();
+        });
+    }
+}
+
+if (pollOpenButton) pollOpenButton.addEventListener("click", openPollModal);
+if (pollCancelButton) pollCancelButton.addEventListener("click", closePollModal);
+if (pollModal) {
+    pollModal.addEventListener("click", (event) => {
+        if (event.target === pollModal) closePollModal();
+    });
+}
+if (pollAddOptionButton && pollOptionsInputs) {
+    pollAddOptionButton.addEventListener("click", () => {
+        const count = pollOptionsInputs.querySelectorAll(".poll-option-input").length;
+        if (count >= 6) return alert("Bình chọn tối đa 6 lựa chọn.");
+        const input = document.createElement("input");
+        input.type = "text";
+        input.className = "poll-option-input";
+        input.maxLength = 80;
+        input.placeholder = `Lựa chọn ${count + 1}`;
+        input.required = true;
+        pollOptionsInputs.append(input);
+        input.focus();
+    });
+}
+if (pollForm) {
+    pollForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const room = currentRoom;
+        const question = pollQuestionInput.value.trim();
+        const options = [...pollOptionsInputs.querySelectorAll(".poll-option-input")]
+            .map((input) => input.value.trim()).filter(Boolean);
+        if (!question || options.length < 2) return alert("Cần câu hỏi và ít nhất 2 lựa chọn.");
+        try {
+            await apiFetch(`/messages/${encodeURIComponent(room)}/polls`, {
+                method: "POST",
+                body: JSON.stringify({ question, options }),
+            });
+            closePollModal();
+            showToast("Đã đăng bình chọn.", "info");
+        } catch (error) {
+            alert(error.message || "Không thể tạo bình chọn.");
+        }
+    });
+}
+
+function openForwardModal(message) {
+    forwardingMessage = message;
+    if (!forwardModal || !forwardTargets) return;
+    forwardTargets.replaceChildren();
+    const targets = [];
+    if (currentRoom !== GOLD_ROOM_ID) {
+        targets.push({ room: GOLD_ROOM_ID, label: "📈 Tín hiệu giá vàng", detail: "Phòng cộng đồng" });
+    }
+    for (const group of groups) {
+        if (group.id !== currentRoom) {
+            targets.push({ room: group.id, label: `👥 ${group.name}`, detail: `${group.members.length} thành viên` });
+        }
+    }
+    for (const user of users) {
+        const room = getPrivateRoomId(currentUsername, user.username);
+        if (room !== currentRoom) {
+            targets.push({ room, label: user.username, detail: "Trò chuyện riêng" });
+        }
+    }
+    if (!targets.length) {
+        const empty = document.createElement("p");
+        empty.className = "forward-empty";
+        empty.textContent = "Chưa có cuộc trò chuyện đích nào khác.";
+        forwardTargets.append(empty);
+    }
+    for (const target of targets) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "forward-target";
+        const label = document.createElement("strong");
+        label.textContent = target.label;
+        const detail = document.createElement("small");
+        detail.textContent = target.detail;
+        button.append(label, detail);
+        button.addEventListener("click", async () => {
+            try {
+                await apiFetch(`/messages/${encodeURIComponent(currentRoom)}/forward`, {
+                    method: "POST",
+                    body: JSON.stringify({ message_id: forwardingMessage._id, target_room: target.room }),
+                });
+                forwardModal.classList.add("hidden");
+                forwardingMessage = null;
+                showToast(`Đã chuyển tiếp tới ${target.label}.`, "info");
+            } catch (error) {
+                alert(error.message || "Không thể chuyển tiếp tin nhắn.");
+            }
+        });
+        forwardTargets.append(button);
+    }
+    forwardModal.classList.remove("hidden");
+}
+
+if (forwardCancelButton) {
+    forwardCancelButton.addEventListener("click", () => {
+        forwardModal?.classList.add("hidden");
+        forwardingMessage = null;
+    });
+}
+if (forwardModal) {
+    forwardModal.addEventListener("click", (event) => {
+        if (event.target === forwardModal) {
+            forwardModal.classList.add("hidden");
+            forwardingMessage = null;
+        }
+    });
+}
+
+function mentionCandidates() {
+    const names = new Set();
+    const group = groups.find((item) => item.id === currentRoom);
+    if (group) group.members.forEach((name) => names.add(name));
+    users.forEach((user) => names.add(user.username));
+    names.delete(currentUsername);
+    return [...names].sort();
+}
+
+function updateMentionPicker() {
+    if (!mentionPicker || !messageInput) return;
+    const caret = messageInput.selectionStart ?? messageInput.value.length;
+    const before = messageInput.value.slice(0, caret);
+    const match = before.match(/(?:^|\s)@([A-Za-z0-9_.-]*)$/);
+    if (!match || !currentRoom) {
+        mentionPicker.classList.add("hidden");
+        return;
+    }
+    const query = match[1].toLocaleLowerCase();
+    const candidates = mentionCandidates()
+        .filter((name) => name.toLocaleLowerCase().includes(query))
+        .slice(0, 6);
+    if (!candidates.length) {
+        mentionPicker.classList.add("hidden");
+        return;
+    }
+    mentionPicker.replaceChildren();
+    for (const name of candidates) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "mention-option";
+        button.setAttribute("role", "option");
+        button.textContent = `@${name}`;
+        button.addEventListener("click", () => {
+            const start = caret - match[1].length - 1;
+            messageInput.value = `${messageInput.value.slice(0, start)}@${name} ${messageInput.value.slice(caret)}`;
+            const nextCaret = start + name.length + 2;
+            messageInput.focus();
+            messageInput.setSelectionRange(nextCaret, nextCaret);
+            mentionPicker.classList.add("hidden");
+        });
+        mentionPicker.append(button);
+    }
+    mentionPicker.classList.remove("hidden");
+}
+
+if (messageInput) {
+    messageInput.addEventListener("input", updateMentionPicker);
+    messageInput.addEventListener("blur", () => {
+        window.setTimeout(() => mentionPicker?.classList.add("hidden"), 150);
+    });
+}
+
+if (sendBtn) sendBtn.addEventListener("click", sendMessage);
+if (messageInput) {
+    messageInput.addEventListener("input", noteComposerTyping);
+    messageInput.addEventListener("blur", stopComposerTyping);
+    messageInput.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" && !event.shiftKey) {
+            event.preventDefault();
+            stopComposerTyping();
+            sendMessage();
+        }
+    });
+}
+
+const chatEmojis = [
+    "😀", "😃", "😄", "😁", "😆", "😅", "😂", "🤣",
+    "😊", "😇", "🙂", "🙃", "😉", "😍", "🥰", "😘",
+    "😋", "😜", "🤔", "🤗", "🥳", "😭", "😢", "😡",
+    "👍", "👎", "👏", "🙌", "🙏", "❤️", "💖", "💕",
+    "💯", "🔥", "✨", "🎉", "🎂", "🌹", "🐱", "🐶",
+];
+let emojiSelectionStart = messageInput?.selectionStart || 0;
+let emojiSelectionEnd = messageInput?.selectionEnd || 0;
+
+if (emojiPicker && emojiPickerButton) {
+    for (const emoji of chatEmojis) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = emoji;
+        button.setAttribute("aria-label", emoji);
+        button.title = emoji;
+        button.addEventListener("pointerdown", (event) => event.preventDefault());
+        button.addEventListener("click", () => {
+            if (!messageInput) return;
+            messageInput.focus();
+            const start = Math.min(emojiSelectionStart, messageInput.value.length);
+            const end = Math.min(Math.max(emojiSelectionEnd, start), messageInput.value.length);
+            messageInput.setRangeText(emoji, start, end, "end");
+            emojiSelectionStart = emojiSelectionEnd = start + emoji.length;
+            emojiPicker.classList.add("hidden");
+            emojiPickerButton.setAttribute("aria-expanded", "false");
+        });
+        emojiPicker.append(button);
+    }
+
+    emojiPickerButton.addEventListener("click", () => {
+        if (messageInput) {
+            emojiSelectionStart = messageInput.selectionStart;
+            emojiSelectionEnd = messageInput.selectionEnd;
+        }
+        const isOpening = emojiPicker.classList.contains("hidden");
+        emojiPicker.classList.toggle("hidden", !isOpening);
+        emojiPickerButton.setAttribute("aria-expanded", String(isOpening));
+    });
+
+    document.addEventListener("pointerdown", (event) => {
+        if (!emojiPicker.contains(event.target) && !emojiPickerButton.contains(event.target)) {
+            emojiPicker.classList.add("hidden");
+            emojiPickerButton.setAttribute("aria-expanded", "false");
+        }
+    });
+
+    document.addEventListener("keydown", (event) => {
+        if (event.key === "Escape" && !emojiPicker.classList.contains("hidden")) {
+            emojiPicker.classList.add("hidden");
+            emojiPickerButton.setAttribute("aria-expanded", "false");
+            emojiPickerButton.focus();
+        }
+    });
+}
+
+const fileInput = document.getElementById("file-input");
+const voiceRecordButton = document.getElementById("voice-record-btn");
+
+function getSupportedAudioMimeType() {
+    if (!window.MediaRecorder) return "";
+    const preferredMimeTypes = [
+        "audio/webm;codecs=opus",
+        "audio/webm",
+        "audio/mp4",
+        "audio/ogg;codecs=opus",
+        "audio/ogg",
+        "audio/mpeg",
+    ];
+    return preferredMimeTypes.find((mimeType) => MediaRecorder.isTypeSupported(mimeType)) || "";
+}
+
+let voiceRecorder = null;
+let voiceRecorderStream = null;
+let voiceRecorderChunks = [];
+let voiceRecordingRoom = "";
+let voiceRecordingSocket = null;
+let isVoiceRecording = false;
+
+async function sendChatFile(file, expectedRoom = currentRoom, expectedSocket = socket) {
+    if (!currentRoom) {
+        alert("Vui lòng chọn người cần nhắn trước khi đính kèm tệp.");
+        return false;
+    }
+    if (currentRoom !== expectedRoom) {
+        alert("Bạn đã đổi cuộc trò chuyện; tệp chưa được gửi.");
+        return false;
+    }
+    if (file.size > 20 * 1024 * 1024) {
+        alert("Tệp vượt quá giới hạn 20 MB.");
+        return false;
+    }
+    if (socket !== expectedSocket || expectedSocket?.readyState !== WebSocket.OPEN) {
+        alert("Đang kết nối lại. Vui lòng thử gửi lại.");
+        return false;
+    }
+
+    const formData = new FormData();
+    formData.append("file", file);
+
+    try {
+        const data = await apiFetch("/upload", {
+            method: "POST",
+            body: formData
+        });
+        if (expectedRoom !== currentRoom || expectedSocket !== socket || expectedSocket.readyState !== WebSocket.OPEN) {
+            throw new Error("Bạn đã chuyển cuộc trò chuyện hoặc bị mất kết nối; tệp chưa được gửi.");
+        }
+        expectedSocket.send(JSON.stringify({
+            type: "chat",
+            content: data.url,
+            ...(pendingReply ? { reply_to: pendingReply.id } : {}),
+        }));
+        clearPendingReply();
+        return true;
+    } catch (error) {
+        alert("Lỗi gửi tệp: " + error.message);
+        return false;
+    }
+}
+
+if (fileInput) {
+    fileInput.addEventListener("change", async function (e) {
+        const file = e.target.files[0];
+        if (!file) return;
+        await sendChatFile(file);
+        fileInput.value = "";
+    });
+}
+
+async function startVoiceRecording() {
+    if (!currentRoom) return alert("Vui lòng chọn một cuộc trò chuyện trước khi ghi thoại.");
+    if (!window.isSecureContext) {
+        return alert("Trình duyệt chặn microphone trên kết nối HTTP. Hãy mở ứng dụng bằng HTTPS để ghi âm trên điện thoại.");
+    }
+    if (!navigator.mediaDevices?.getUserMedia) {
+        return alert("Trình duyệt này không hỗ trợ ghi âm thoại. Hãy thử bằng trình duyệt mới hơn.");
+    }
+    if (!window.MediaRecorder) {
+        return alert("Trình duyệt không hỗ trợ ghi âm cho tin nhắn thoại.");
+    }
+
+    const requestedRoom = currentRoom;
+    const requestedSocket = socket;
+    try {
+        voiceRecorderStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const mimeType = getSupportedAudioMimeType();
+        voiceRecorder = new MediaRecorder(voiceRecorderStream, mimeType ? { mimeType } : undefined);
+        voiceRecorderChunks = [];
+        voiceRecorderRoom = requestedRoom;
+        voiceRecordingSocket = requestedSocket;
+        isVoiceRecording = true;
+        if (voiceRecordButton) {
+            voiceRecordButton.textContent = "⏹️";
+            voiceRecordButton.title = "Dừng ghi tin nhắn thoại";
+            voiceRecordButton.setAttribute("aria-label", "Dừng ghi tin nhắn thoại");
+        }
+
+        voiceRecorder.ondataavailable = (event) => {
+            if (event.data?.size) voiceRecorderChunks.push(event.data);
+        };
+
+        voiceRecorder.onstop = async () => {
+            const stream = voiceRecorderStream;
+            voiceRecorderStream = null;
+            voiceRecorder = null;
+            if (stream) stream.getTracks().forEach((track) => track.stop());
+            if (!voiceRecorderChunks.length) {
+                isVoiceRecording = false;
+                if (voiceRecordButton) {
+                    voiceRecordButton.textContent = "🎙️";
+                    voiceRecordButton.title = "Ghi tin nhắn thoại";
+                    voiceRecordButton.setAttribute("aria-label", "Ghi tin nhắn thoại");
+                }
+                return;
+            }
+            const mimeType = voiceRecorderChunks[0]?.type || getSupportedAudioMimeType() || "audio/webm";
+            const audioBlob = new Blob(voiceRecorderChunks, { type: mimeType });
+            const audioFile = new File([
+                audioBlob,
+            ], `voice-${Date.now()}.${mimeType.includes("mp4") ? "m4a" : mimeType.includes("mpeg") ? "mp3" : mimeType.includes("ogg") ? "ogg" : mimeType.includes("wav") ? "wav" : "webm"}`, {
+                type: mimeType,
+            });
+            isVoiceRecording = false;
+            if (voiceRecordButton) {
+                voiceRecordButton.textContent = "🎙️";
+                voiceRecordButton.title = "Ghi tin nhắn thoại";
+                voiceRecordButton.setAttribute("aria-label", "Ghi tin nhắn thoại");
+            }
+            await sendChatFile(audioFile, voiceRecorderRoom, voiceRecordingSocket);
+            voiceRecorderRoom = "";
+            voiceRecordingSocket = null;
+        };
+
+        voiceRecorder.start();
+    } catch (error) {
+        voiceRecorderStream?.getTracks().forEach((track) => track.stop());
+        voiceRecorderStream = null;
+        voiceRecorder = null;
+        isVoiceRecording = false;
+        if (voiceRecordButton) {
+            voiceRecordButton.textContent = "🎙️";
+            voiceRecordButton.title = "Ghi tin nhắn thoại";
+            voiceRecordButton.setAttribute("aria-label", "Ghi tin nhắn thoại");
+        }
+        alert(error.message || "Không thể truy cập microphone để ghi tin nhắn thoại.");
+    }
+}
+
+function stopVoiceRecording() {
+    if (!voiceRecorder || !isVoiceRecording) return;
+    voiceRecorder.stop();
+}
+
+if (voiceRecordButton) {
+    voiceRecordButton.addEventListener("click", () => {
+        if (isVoiceRecording) {
+            stopVoiceRecording();
+            return;
+        }
+        startVoiceRecording();
+    });
+}
+
+let cameraStream = null;
+let cameraAudioStream = null;
+let capturedPhoto = null;
+let recordedVideo = null;
+let recordedVideoUrl = "";
+let mediaRecorder = null;
+let recordedVideoChunks = [];
+let cameraRoom = "";
+let cameraSocket = null;
+const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
+
+function stopCamera() {
+    cameraStream?.getTracks().forEach((track) => track.stop());
+    cameraAudioStream?.getTracks().forEach((track) => track.stop());
+    cameraStream = null;
+    cameraAudioStream = null;
+    if (cameraPreview) cameraPreview.srcObject = null;
+}
+
+function closeCamera() {
+    if (mediaRecorder && mediaRecorder.state !== "inactive") {
+        mediaRecorder.onstop = null;
+        mediaRecorder.stop();
+    }
+    mediaRecorder = null;
+    stopCamera();
+    capturedPhoto = null;
+    recordedVideo = null;
+    recordedVideoChunks = [];
+    if (recordedVideoUrl) URL.revokeObjectURL(recordedVideoUrl);
+    recordedVideoUrl = "";
+    if (recordedVideoPreview) {
+        recordedVideoPreview.pause();
+        recordedVideoPreview.removeAttribute("src");
+        recordedVideoPreview.load();
+    }
+    cameraCanvas?.getContext("2d")?.clearRect(0, 0, cameraCanvas.width, cameraCanvas.height);
+    cameraModal?.classList.add("hidden");
+    cameraPreview?.classList.remove("hidden");
+    recordedVideoPreview?.classList.add("hidden");
+    cameraCanvas?.classList.add("hidden");
+    capturePhotoButton?.classList.remove("hidden");
+    startVideoRecordingButton?.classList.remove("hidden");
+    stopVideoRecordingButton?.classList.add("hidden");
+    retakePhotoButton?.classList.add("hidden");
+    sendPhotoButton?.classList.add("hidden");
+    sendRecordedVideoButton?.classList.add("hidden");
+    if (cameraRecordingStatus) cameraRecordingStatus.textContent = "";
+    cameraRoom = "";
+    cameraSocket = null;
+}
+
+if (openCameraButton) {
+    openCameraButton.addEventListener("click", async () => {
+        if (!currentRoom) return alert("Vui lòng chọn một cuộc trò chuyện trước khi chụp ảnh.");
+        if (!navigator.mediaDevices?.getUserMedia) {
+            return alert("Trình duyệt không hỗ trợ camera hoặc trang chưa được mở qua HTTPS.");
+        }
+        const requestedRoom = currentRoom;
+        const requestedSocket = socket;
+        openCameraButton.disabled = true;
+        try {
+            cameraStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
+            cameraPreview.srcObject = cameraStream;
+            await cameraPreview.play();
+            if (requestedRoom !== currentRoom || requestedSocket !== socket) {
+                stopCamera();
+                return alert("Cuộc trò chuyện đã thay đổi; camera chưa được mở.");
+            }
+            cameraRoom = requestedRoom;
+            cameraSocket = requestedSocket;
+            cameraCanvas.classList.add("hidden");
+            cameraPreview.classList.remove("hidden");
+            recordedVideoPreview.classList.add("hidden");
+            capturePhotoButton.classList.remove("hidden");
+            startVideoRecordingButton.classList.remove("hidden");
+            stopVideoRecordingButton.classList.add("hidden");
+            retakePhotoButton.classList.add("hidden");
+            sendPhotoButton.classList.add("hidden");
+            sendRecordedVideoButton.classList.add("hidden");
+            cameraRecordingStatus.textContent = "";
+            cameraModal.classList.remove("hidden");
+        } catch (error) {
+            stopCamera();
+            alert("Không thể mở camera. Hãy kiểm tra quyền truy cập camera và thử lại.");
+        } finally {
+            openCameraButton.disabled = false;
+        }
+    });
+}
+
+if (capturePhotoButton) {
+    capturePhotoButton.addEventListener("click", () => {
+        if (!cameraPreview.videoWidth || !cameraPreview.videoHeight) {
+            return alert("Camera chưa sẵn sàng. Vui lòng thử lại.");
+        }
+        cameraCanvas.width = cameraPreview.videoWidth;
+        cameraCanvas.height = cameraPreview.videoHeight;
+        const context = cameraCanvas.getContext("2d");
+        if (!context) return alert("Không thể chụp ảnh trên trình duyệt này.");
+        context.drawImage(cameraPreview, 0, 0, cameraCanvas.width, cameraCanvas.height);
+        cameraCanvas.toBlob((blob) => {
+            if (!blob) return alert("Không thể tạo ảnh chụp. Vui lòng thử lại.");
+            capturedPhoto = new File([blob], `photo-${Date.now()}.jpg`, { type: "image/jpeg" });
+            stopCamera();
+            cameraPreview.classList.add("hidden");
+            cameraCanvas.classList.remove("hidden");
+            recordedVideoPreview.classList.add("hidden");
+            capturePhotoButton.classList.add("hidden");
+            startVideoRecordingButton.classList.add("hidden");
+            retakePhotoButton.classList.remove("hidden");
+            sendPhotoButton.classList.remove("hidden");
+        }, "image/jpeg", 0.9);
+    });
+}
+
+if (retakePhotoButton) {
+    retakePhotoButton.addEventListener("click", async () => {
+        retakePhotoButton.disabled = true;
+        try {
+            cameraStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
+            cameraPreview.srcObject = cameraStream;
+            await cameraPreview.play();
+            capturedPhoto = null;
+            cameraCanvas.classList.add("hidden");
+            cameraPreview.classList.remove("hidden");
+            recordedVideoPreview.classList.add("hidden");
+            retakePhotoButton.classList.add("hidden");
+            sendPhotoButton.classList.add("hidden");
+            capturePhotoButton.classList.remove("hidden");
+            startVideoRecordingButton.classList.remove("hidden");
+            cameraRecordingStatus.textContent = "";
+        } catch (error) {
+            stopCamera();
+            alert("Không thể mở lại camera. Hãy kiểm tra quyền truy cập camera và thử lại.");
+        } finally {
+            retakePhotoButton.disabled = false;
+        }
+    });
+}
+
+if (startVideoRecordingButton) {
+    startVideoRecordingButton.addEventListener("click", async () => {
+        if (!cameraStream?.getVideoTracks().length) {
+            return alert("Camera chưa sẵn sàng. Vui lòng đóng và mở lại camera.");
+        }
+        if (!window.MediaRecorder) {
+            return alert("Trình duyệt không hỗ trợ quay video.");
+        }
+        const mimeType = typeof MediaRecorder.isTypeSupported === "function"
+            ? ["video/webm;codecs=vp8,opus", "video/webm", "video/mp4"]
+                .find((type) => MediaRecorder.isTypeSupported(type))
+            : "";
+        if (!mimeType) return alert("Trình duyệt không hỗ trợ định dạng video được máy chủ chấp nhận.");
+
+        startVideoRecordingButton.disabled = true;
+        try {
+            cameraAudioStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+            if (!cameraModal || cameraModal.classList.contains("hidden") || !cameraStream) {
+                stopCamera();
+                return;
+            }
+            const recordingStream = new MediaStream([
+                ...cameraStream.getVideoTracks(),
+                ...cameraAudioStream.getAudioTracks(),
+            ]);
+            recordedVideoChunks = [];
+            recordedVideo = null;
+            let exceededLimit = false;
+            mediaRecorder = new MediaRecorder(recordingStream, { mimeType });
+            mediaRecorder.ondataavailable = (event) => {
+                if (!event.data.size) return;
+                const totalSize = recordedVideoChunks.reduce((total, chunk) => total + chunk.size, 0) + event.data.size;
+                if (totalSize > MAX_UPLOAD_BYTES) {
+                    exceededLimit = true;
+                    if (mediaRecorder?.state === "recording") mediaRecorder.stop();
+                    return;
+                }
+                recordedVideoChunks.push(event.data);
+            };
+            mediaRecorder.onstop = () => {
+                cameraAudioStream?.getTracks().forEach((track) => track.stop());
+                cameraAudioStream = null;
+                startVideoRecordingButton.classList.remove("hidden");
+                startVideoRecordingButton.disabled = false;
+                stopVideoRecordingButton.classList.add("hidden");
+                if (exceededLimit) {
+                    recordedVideoChunks = [];
+                    capturePhotoButton.classList.remove("hidden");
+                    cameraRecordingStatus.textContent = "Video vượt quá giới hạn 20 MB.";
+                    alert("Video đã vượt quá giới hạn 20 MB. Vui lòng quay clip ngắn hơn.");
+                    mediaRecorder = null;
+                    return;
+                }
+                const videoBlob = new Blob(recordedVideoChunks, { type: mimeType });
+                recordedVideoChunks = [];
+                if (!videoBlob.size) {
+                    capturePhotoButton.classList.remove("hidden");
+                    cameraRecordingStatus.textContent = "Không tạo được video. Vui lòng thử lại.";
+                    alert("Không tạo được video. Vui lòng thử quay lại.");
+                    mediaRecorder = null;
+                    return;
+                }
+                recordedVideo = new File(
+                    [videoBlob],
+                    `video-${Date.now()}.${mimeType.startsWith("video/mp4") ? "mp4" : "webm"}`,
+                    { type: mimeType.startsWith("video/mp4") ? "video/mp4" : "video/webm" },
+                );
+                recordedVideoUrl = URL.createObjectURL(recordedVideo);
+                recordedVideoPreview.src = recordedVideoUrl;
+                cameraPreview.classList.add("hidden");
+                cameraCanvas.classList.add("hidden");
+                recordedVideoPreview.classList.remove("hidden");
+                capturePhotoButton.classList.add("hidden");
+                startVideoRecordingButton.classList.add("hidden");
+                retakePhotoButton.classList.remove("hidden");
+                sendRecordedVideoButton.classList.remove("hidden");
+                cameraRecordingStatus.textContent = `Đã quay ${(recordedVideo.size / (1024 * 1024)).toFixed(1)} MB.`;
+                mediaRecorder = null;
+            };
+            mediaRecorder.start(1000);
+            capturePhotoButton.classList.add("hidden");
+            startVideoRecordingButton.classList.add("hidden");
+            stopVideoRecordingButton.classList.remove("hidden");
+            cameraRecordingStatus.textContent = "Đang quay video có âm thanh (tối đa 20 MB)...";
+        } catch (error) {
+            cameraAudioStream?.getTracks().forEach((track) => track.stop());
+            cameraAudioStream = null;
+            mediaRecorder = null;
+            capturePhotoButton.classList.remove("hidden");
+            startVideoRecordingButton.classList.remove("hidden");
+            stopVideoRecordingButton.classList.add("hidden");
+            cameraRecordingStatus.textContent = "";
+            alert("Không thể bắt đầu quay video. Hãy kiểm tra quyền truy cập micro và thử lại.");
+        } finally {
+            startVideoRecordingButton.disabled = false;
+        }
+    });
+}
+
+if (stopVideoRecordingButton) {
+    stopVideoRecordingButton.addEventListener("click", () => {
+        if (mediaRecorder?.state === "recording") {
+            stopVideoRecordingButton.disabled = true;
+            cameraRecordingStatus.textContent = "Đang xử lý video...";
+            mediaRecorder.stop();
+            stopVideoRecordingButton.disabled = false;
+        }
+    });
+}
+
+if (sendRecordedVideoButton) {
+    sendRecordedVideoButton.addEventListener("click", async () => {
+        if (!recordedVideo) return;
+        sendRecordedVideoButton.disabled = true;
+        const sent = await sendChatFile(recordedVideo, cameraRoom, cameraSocket);
+        sendRecordedVideoButton.disabled = false;
+        if (sent) closeCamera();
+    });
+}
+
+if (sendPhotoButton) {
+    sendPhotoButton.addEventListener("click", async () => {
+        if (!capturedPhoto) return;
+        sendPhotoButton.disabled = true;
+        const sent = await sendChatFile(capturedPhoto, cameraRoom, cameraSocket);
+        sendPhotoButton.disabled = false;
+        if (sent) closeCamera();
+    });
+}
+
+if (closeCameraButton) closeCameraButton.addEventListener("click", closeCamera);
+if (cameraModal) {
+    cameraModal.addEventListener("click", (event) => {
+        if (event.target === cameraModal) closeCamera();
+    });
+}
+document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && cameraModal && !cameraModal.classList.contains("hidden")) closeCamera();
+});
+
+if (logoutBtn) logoutBtn.addEventListener("click", () => signOut());
+if (userSearch) userSearch.addEventListener("input", renderUsersList);
+if (userSearch) userSearch.addEventListener("input", renderGroupsList);
+document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && currentRoom) markChatRead(currentRoom);
+});
+
+const backUsersBtn = document.getElementById("back-users-btn");
+if (backUsersBtn) {
+    backUsersBtn.addEventListener("click", () => {
+        if (chatLayout) chatLayout.classList.remove("mobile-chat-open");
+    });
+}
+
+function createFriendItem(user, actions = [], onSelect = null) {
+    const item = document.createElement("article");
+    item.className = "friend-item";
+    const avatar = document.createElement("img");
+    avatar.className = "tg-avatar";
+    avatar.alt = "";
+    setAvatarImage(avatar, user.avatar_url);
+    const identity = document.createElement("div");
+    identity.className = "friend-item-identity";
+    const name = document.createElement("strong");
+    name.textContent = user.username;
+    const bio = document.createElement("span");
+    bio.textContent = user.bio || "Thành viên Chat Realtime";
+    identity.append(name, bio);
+    if (onSelect) {
+        const openButton = document.createElement("button");
+        openButton.type = "button";
+        openButton.className = "friend-item-open";
+        openButton.setAttribute("aria-label", `Mở trò chuyện với ${user.username}`);
+        openButton.append(avatar, identity);
+        openButton.addEventListener("click", onSelect);
+        item.append(openButton);
+    } else {
+        item.append(avatar, identity);
+    }
+    for (const action of actions) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = action.className || "friend-item-action";
+        button.textContent = action.label;
+        button.addEventListener("click", () => action.onClick(button));
+        item.append(button);
+    }
+    return item;
+}
+
+function showFriendListMessage(container, message) {
+    if (!container) return;
+    const empty = document.createElement("p");
+    empty.className = "friend-list-empty";
+    empty.textContent = message;
+    container.replaceChildren(empty);
+}
+
+async function loadFriendLists() {
+    if (!friendRequestsList || !friendsList) return;
+    friendRequestsList.setAttribute("aria-busy", "true");
+    friendsList.setAttribute("aria-busy", "true");
+    try {
+        const [requests, friends, contacts] = await Promise.all([
+            apiFetch("/friend-requests"),
+            apiFetch("/friends"),
+            apiFetch("/contacts"),
+        ]);
+        friendRequestsList.replaceChildren();
+        if (!requests.length) showFriendListMessage(friendRequestsList, "Chưa có lời mời kết bạn.");
+        for (const request of requests) {
+            const accept = {
+                label: "Chấp nhận",
+                className: "friend-item-action primary",
+                onClick: async () => {
+                    try {
+                        await apiFetch(`/friend-requests/${encodeURIComponent(request.id)}/accept`, { method: "POST" });
+                        await loadFriendLists();
+                    } catch (error) {
+                        alert(error.message || "Không thể chấp nhận lời mời.");
+                    }
+                },
+            };
+            const decline = {
+                label: "Từ chối",
+                onClick: async () => {
+                    try {
+                        await apiFetch(`/friend-requests/${encodeURIComponent(request.id)}`, { method: "DELETE" });
+                        await loadFriendLists();
+                    } catch (error) {
+                        alert(error.message || "Không thể từ chối lời mời.");
+                    }
+                },
+            };
+            friendRequestsList.append(createFriendItem(request, [accept, decline]));
+        }
+
+        const directory = new Map();
+        for (const contact of contacts) directory.set(contact.username, contact);
+        for (const friend of friends) directory.set(friend.username, friend);
+        friendsList.replaceChildren();
+        if (!directory.size) showFriendListMessage(friendsList, "Danh bạ trống. Hãy tìm bạn bằng số điện thoại.");
+        for (const friend of directory.values()) {
+            const chat = {
+                label: "Mở trò chuyện",
+                className: "friend-item-action primary",
+                onClick: () => {
+                    contactsModal?.classList.add("hidden");
+                    switchPrivateChat(friend.username, friend.avatar_url);
+                },
+            };
+            friendsList.append(createFriendItem(friend, [chat]));
+        }
+    } catch (error) {
+        showFriendListMessage(friendRequestsList, error.message || "Không thể tải danh sách bạn bè.");
+        showFriendListMessage(friendsList, "Hãy thử tải lại danh sách.");
+    } finally {
+        friendRequestsList.removeAttribute("aria-busy");
+        friendsList.removeAttribute("aria-busy");
+    }
+}
+
+function setContactsView(view) {
+    const showDirectory = view !== "search";
+    friendsDirectoryView?.classList.toggle("hidden", !showDirectory);
+    friendsSearchView?.classList.toggle("hidden", showDirectory);
+    contactsDirectoryTab?.classList.toggle("active", showDirectory);
+    contactsDirectoryTab?.setAttribute("aria-selected", String(showDirectory));
+    contactsSearchTab?.classList.toggle("active", !showDirectory);
+    contactsSearchTab?.setAttribute("aria-selected", String(!showDirectory));
+}
+
+contactsDirectoryTab?.addEventListener("click", () => setContactsView("friends"));
+contactsSearchTab?.addEventListener("click", () => setContactsView("search"));
+
+async function openContactsModal(view = "friends") {
+    if (!contactsModal) return;
+    contactsModal.classList.remove("hidden");
+    setContactsView(view);
+    if (view === "search" && friendSearchStatus) friendSearchStatus.textContent = "";
+    if (view === "search" && friendSearchResult) {
+        friendSearchResult.replaceChildren();
+        friendSearchResult.classList.add("hidden");
+    }
+    await loadFriendLists();
+}
+
+document.getElementById("contacts-close-btn")?.addEventListener("click", () => {
+    contactsModal?.classList.add("hidden");
+});
+contactsModal?.addEventListener("click", (event) => {
+    if (event.target === contactsModal) contactsModal.classList.add("hidden");
+});
+friendSearchForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const phone = friendPhoneSearch?.value.trim();
+    if (!phone || !friendSearchStatus || !friendSearchResult) return;
+    friendSearchStatus.textContent = "Đang tìm...";
+    friendSearchResult.replaceChildren();
+    friendSearchResult.classList.add("hidden");
+    try {
+        const user = await apiFetch(`/friends/search?phone=${encodeURIComponent(phone)}`);
+        const openChat = () => {
+            contactsModal?.classList.add("hidden");
+            switchPrivateChat(user.username, user.avatar_url);
+        };
+        const chatAction = {
+            label: "Mở trò chuyện",
+            className: "friend-item-action primary",
+            onClick: openChat,
+        };
+        const addAction = {
+            label: "Kết bạn",
+            className: "friend-item-action primary",
+            onClick: async (addButton) => {
+                addButton.disabled = true;
+                try {
+                    await apiFetch("/friend-requests", {
+                        method: "POST",
+                        body: JSON.stringify({ phone }),
+                    });
+                    addButton.textContent = "Đã gửi lời mời";
+                    if (friendSearchStatus) friendSearchStatus.textContent = "Đã gửi lời mời kết bạn.";
+                } catch (error) {
+                    addButton.disabled = false;
+                    alert(error.message || "Không thể gửi lời mời kết bạn.");
+                }
+            },
+        };
+        friendSearchResult.append(createFriendItem(user, [chatAction, addAction], openChat));
+        friendSearchResult.classList.remove("hidden");
+        friendSearchStatus.textContent = "Đã tìm thấy và lưu vào danh bạ.";
+        await loadFriendLists();
+    } catch (error) {
+        friendSearchStatus.textContent = error.message || "Không tìm thấy tài khoản.";
+    }
+});
+
+const myProfileBtn = document.getElementById("my-profile-modal-btn");
+let profileAvatarObjectUrl = "";
+
+function setProfileAvatarPreview(source) {
+    if (!profileAvatarPreview) return;
+    if (profileAvatarObjectUrl) {
+        URL.revokeObjectURL(profileAvatarObjectUrl);
+        profileAvatarObjectUrl = "";
+    }
+    setAvatarImage(profileAvatarPreview, source);
+}
+
+async function openMyProfile() {
+    try {
+        const user = await apiFetch(`/profile/${encodeURIComponent(currentUsername)}`);
+        if (profileUsername) profileUsername.textContent = user.username;
+        if (profilePhoneInput) profilePhoneInput.value = user.phone || "";
+        if (profileAvatarInput) profileAvatarInput.value = user.avatar_url || "";
+        if (profileAvatarFile) profileAvatarFile.value = "";
+        if (profileAvatarFileName) profileAvatarFileName.textContent = "JPG, PNG, GIF hoặc WebP";
+        setProfileAvatarPreview(user.avatar_url || DEFAULT_AVATAR);
+        if (profileBioInput) profileBioInput.value = user.bio || "";
+        if (profileModal) profileModal.classList.remove("hidden");
+    } catch (error) {
+        alert(error.message || "Không thể tải hồ sơ.");
+    }
+}
+
+myProfileBtn?.addEventListener("click", openMyProfile);
+appRailAvatarButton?.addEventListener("click", openMyProfile);
+
+if (profileAvatarFile) {
+    profileAvatarFile.addEventListener("change", () => {
+        const file = profileAvatarFile.files?.[0];
+        if (!file) return;
+        if (!["image/jpeg", "image/png", "image/gif", "image/webp"].includes(file.type)) {
+            alert("Chọn ảnh JPG, PNG, GIF hoặc WebP.");
+            profileAvatarFile.value = "";
+            return;
+        }
+        if (file.size > 20 * 1024 * 1024) {
+            alert("Ảnh đại diện không được lớn hơn 20 MB.");
+            profileAvatarFile.value = "";
+            return;
+        }
+        if (profileAvatarObjectUrl) URL.revokeObjectURL(profileAvatarObjectUrl);
+        profileAvatarObjectUrl = URL.createObjectURL(file);
+        if (profileAvatarPreview) profileAvatarPreview.src = profileAvatarObjectUrl;
+        if (profileAvatarFileName) profileAvatarFileName.textContent = file.name;
+    });
+}
+
+if (profileAvatarInput) {
+    profileAvatarInput.addEventListener("input", () => {
+        if (!profileAvatarFile?.files?.length) setProfileAvatarPreview(profileAvatarInput.value.trim());
+    });
+}
+
+const closeProfileBtn = document.getElementById("close-profile-btn");
+if (closeProfileBtn) {
+    closeProfileBtn.addEventListener("click", () => {
+        if (profileModal) profileModal.classList.add("hidden");
+    });
+}
+
+if (profileModal) {
+    profileModal.addEventListener("click", (event) => {
+        if (event.target === profileModal) profileModal.classList.add("hidden");
+    });
+}
+
+const saveProfileBtn = document.getElementById("save-profile-btn");
+if (saveProfileBtn) {
+    saveProfileBtn.addEventListener("click", async () => {
+        try {
+            const selectedAvatar = profileAvatarFile?.files?.[0];
+            let avatarUrl = profileAvatarInput.value.trim();
+            if (selectedAvatar) {
+                const formData = new FormData();
+                formData.append("file", selectedAvatar);
+                const uploadedAvatar = await apiFetch("/upload", {
+                    method: "POST",
+                    body: formData,
+                });
+                avatarUrl = uploadedAvatar.url;
+                profileAvatarInput.value = avatarUrl;
+                profileAvatarFile.value = "";
+                if (profileAvatarFileName) profileAvatarFileName.textContent = "JPG, PNG, GIF hoặc WebP";
+                setProfileAvatarPreview(avatarUrl);
+            }
+            await apiFetch(`/profile/${encodeURIComponent(currentUsername)}`, {
+                method: "PUT",
+                body: JSON.stringify({
+                    avatar_url: avatarUrl,
+                    bio: profileBioInput.value.trim(),
+                    phone: profilePhoneInput?.value.trim() || "",
+                }),
+            });
+            if (profileModal) profileModal.classList.add("hidden");
+            await loadUsersList();
+            const myProfile = await apiFetch(`/profile/${encodeURIComponent(currentUsername)}`);
+            setAvatarImage(appRailAvatar, myProfile.avatar_url);
+            if (currentTargetUser === currentUsername && headerAvatar) {
+                setAvatarImage(headerAvatar, myProfile.avatar_url);
+            }
+            if (currentTargetUser === currentUsername && conversationInfoAvatar) {
+                setAvatarImage(conversationInfoAvatar, myProfile.avatar_url);
+            }
+        } catch (error) {
+            alert(error.message || "Không thể lưu hồ sơ.");
+        }
+    });
+}
+
+function parseYouTubeLink(value) {
+    let url;
+    try {
+        url = new URL(value);
+    } catch {
+        return null;
+    }
+    const host = url.hostname.toLowerCase();
+    const isShortLink = host === "youtu.be";
+    const isYouTubeHost = [
+        "youtube.com",
+        "www.youtube.com",
+        "m.youtube.com",
+        "music.youtube.com",
+        "youtube-nocookie.com",
+        "www.youtube-nocookie.com",
+    ].includes(host);
+    if (url.protocol !== "https:" || (!isShortLink && !isYouTubeHost)) return null;
+
+    let videoId = "";
+    if (isShortLink) {
+        videoId = url.pathname.split("/").filter(Boolean)[0] || "";
+    } else {
+        videoId = url.searchParams.get("v") || "";
+        const pathMatch = url.pathname.match(/^\/(?:embed|shorts|live)\/([^/]+)/);
+        if (!videoId && pathMatch) videoId = pathMatch[1];
+    }
+    const playlistId = url.searchParams.get("list") || "";
+    if (videoId && !/^[A-Za-z0-9_-]{11}$/.test(videoId)) return null;
+    if (playlistId && !/^[A-Za-z0-9_-]{10,100}$/.test(playlistId)) return null;
+    if (!videoId && !playlistId) return null;
+
+    const embedUrl = videoId ?
+        new URL(`/embed/${encodeURIComponent(videoId)}`, "https://www.youtube-nocookie.com") :
+        new URL("/embed/videoseries", "https://www.youtube-nocookie.com");
+    embedUrl.searchParams.set("rel", "0");
+    if (playlistId) embedUrl.searchParams.set("list", playlistId);
+    return {
+        embedUrl: embedUrl.href,
+        key: `${videoId}:${playlistId}`,
+        videoId,
+        playlistId,
+        defaultName: playlistId && !videoId ? "Playlist YouTube" : `YouTube · ${videoId}`,
+    };
+}
+
+function musicStorageKey(username) {
+    return `chat_youtube_library_${username}`;
+}
+
+function legacyMusicStorageKey(username) {
+    return `chat_youtube_playlist_${username}`;
+}
+
+function getActiveMusicPlaylist() {
+    let active = musicLibrary.find((playlist) => playlist.id === activeMusicPlaylistId);
+    if (!active) {
+        active = musicLibrary[0];
+        activeMusicPlaylistId = active?.id || "";
+    }
+    if (!active) {
+        active = { id: "default", name: "Danh sách của tôi", tracks: [] };
+        musicLibrary = [active];
+        activeMusicPlaylistId = active.id;
+    }
+    musicPlaylist = active.tracks;
+    return active;
+}
+
+function normalizeMusicTracks(entries) {
+    if (!Array.isArray(entries)) return [];
+    return entries.slice(0, 100).flatMap((entry) => {
+        if (!entry || typeof entry.sourceUrl !== "string" || typeof entry.name !== "string") return [];
+        const parsed = parseYouTubeLink(entry.sourceUrl);
+        return parsed ? [{ ...parsed, name: entry.name.slice(0, 100), sourceUrl: entry.sourceUrl }] : [];
+    });
+}
+
+function normalizeMusicHistory(entries) {
+    if (!Array.isArray(entries)) return [];
+    return entries.slice(0, 100).flatMap((entry) => {
+        if (!entry || typeof entry.sourceUrl !== "string" || typeof entry.name !== "string") return [];
+        const parsed = parseYouTubeLink(entry.sourceUrl);
+        return parsed ? [{
+            ...parsed,
+            name: entry.name.slice(0, 100),
+            sourceUrl: entry.sourceUrl,
+            playedAt: Number.isFinite(entry.playedAt) ? entry.playedAt : 0,
+        }] : [];
+    });
+}
+
+function saveYouTubePlaylist() {
+    try {
+        getActiveMusicPlaylist();
+        localStorage.setItem(musicStorageKey(currentUsername), JSON.stringify({
+            version: 2,
+            activePlaylistId: activeMusicPlaylistId,
+            playlists: musicLibrary.map(({ id, name, tracks }) => ({
+                id,
+                name,
+                tracks: tracks.map(({ name: trackName, sourceUrl }) => ({ name: trackName, sourceUrl })),
+            })),
+            favorites: musicFavorites.map(({ name, sourceUrl }) => ({ name, sourceUrl })),
+            history: musicHistory.slice(0, 100).map(({ name, sourceUrl, playedAt }) => ({
+                name,
+                sourceUrl,
+                playedAt,
+            })),
+            shuffle: musicShuffle,
+            repeatMode: musicRepeatMode,
+        }));
+        return true;
+    } catch (error) {
+        if (musicFeedback) {
+            musicFeedback.textContent = error.message || "Không thể lưu danh sách link trong trình duyệt.";
+            musicFeedback.classList.add("error");
+        }
+        return false;
+    }
+}
+
+function getVisibleMusicTracks() {
+    if (musicLibraryView === "favorites") return musicFavorites;
+    if (musicLibraryView === "history") return musicHistory;
+    return getActiveMusicPlaylist().tracks;
+}
+
+function updateMusicLibraryControls() {
+    if (musicLibrarySelect) {
+        musicLibrarySelect.replaceChildren();
+        for (const playlist of musicLibrary) {
+            const option = document.createElement("option");
+            option.value = playlist.id;
+            option.textContent = playlist.name;
+            option.selected = playlist.id === activeMusicPlaylistId;
+            musicLibrarySelect.append(option);
+        }
+    }
+    document.querySelectorAll("[data-music-library-view]").forEach((button) => {
+        const active = button.dataset.musicLibraryView === musicLibraryView;
+        button.classList.toggle("active", active);
+        button.setAttribute("aria-pressed", String(active));
+    });
+    if (musicShuffleButton) {
+        musicShuffleButton.textContent = `🔀 Trộn: ${musicShuffle ? "bật" : "tắt"}`;
+        musicShuffleButton.setAttribute("aria-pressed", String(musicShuffle));
+    }
+    if (musicRepeatButton) {
+        const labels = { off: "tắt", all: "tất cả", one: "một bài" };
+        musicRepeatButton.textContent = `🔁 Lặp: ${labels[musicRepeatMode] || "tắt"}`;
+        musicRepeatButton.setAttribute("aria-label", `Chế độ lặp: ${labels[musicRepeatMode] || "tắt"}`);
+    }
+}
+
+function addMusicHistory(track) {
+    musicHistory = [
+        { name: track.name, sourceUrl: track.sourceUrl, playedAt: Date.now() },
+        ...musicHistory.filter((item) => item.sourceUrl !== track.sourceUrl),
+    ].slice(0, 100);
+    saveYouTubePlaylist();
+}
+
+function openMusicTrackFromLibrary(track) {
+    const active = getActiveMusicPlaylist();
+    let index = active.tracks.findIndex((item) => item.key === track.key);
+    if (index < 0) {
+        if (active.tracks.length >= 100) {
+            showToast("Playlist hiện tại đã đạt giới hạn 100 video.", "error");
+            return;
+        }
+        active.tracks.push(track);
+        index = active.tracks.length - 1;
+        if (!saveYouTubePlaylist()) return;
+    }
+    musicLibraryView = "playlist";
+    renderMusicPlaylist();
+    playMusicTrack(index);
+}
+
+function addMusicTrackToQueue(track, { prepend = false } = {}) {
+    const active = getActiveMusicPlaylist();
+    const existingIndex = active.tracks.findIndex((item) => item.key === track.key);
+    if (existingIndex >= 0) return existingIndex;
+    if (active.tracks.length >= 100) {
+        showToast("Playlist hiện tại đã đạt giới hạn 100 video.", "error");
+        return -1;
+    }
+    if (prepend) {
+        active.tracks.unshift(track);
+        if (currentMusicIndex >= 0) currentMusicIndex++;
+    }
+    else active.tracks.push(track);
+    saveYouTubePlaylist();
+    renderMusicPlaylist();
+    updateMusicTransportControls();
+    return active.tracks.findIndex((item) => item.key === track.key);
+}
+
+function renderMusicPlaylist() {
+    if (!musicPlaylistElement) return;
+    musicPlaylistElement.replaceChildren();
+    getActiveMusicPlaylist();
+    updateMusicLibraryControls();
+    const tracks = getVisibleMusicTracks();
+    const activePlaylist = getActiveMusicPlaylist();
+    if (musicTrackCount) {
+        musicTrackCount.textContent = musicLibraryView === "favorites" ?
+            `${tracks.length} yêu thích` :
+            musicLibraryView === "history" ? `${tracks.length} gần đây` :
+                `${activePlaylist.tracks.length} bài`;
+    }
+    if (!tracks.length) {
+        const empty = document.createElement("p");
+        empty.className = "music-playlist-empty";
+        empty.textContent = musicLibraryView === "favorites" ? "Chưa có video yêu thích." :
+            musicLibraryView === "history" ? "Lịch sử phát đang trống." :
+                "Playlist này chưa có video nào.";
+        musicPlaylistElement.append(empty);
+        return;
+    }
+    tracks.forEach((item, visibleIndex) => {
+        const queueIndex = activePlaylist.tracks.findIndex((track) => track.key === item.key);
+        const card = document.createElement("li");
+        card.className = `music-track-row${item.key === currentMusicTrack?.key ? " active" : ""}`;
+        card.draggable = musicLibraryView === "playlist";
+        card.dataset.index = String(visibleIndex);
+        card.addEventListener("dragstart", (event) => {
+            if (musicLibraryView !== "playlist") return;
+            draggedMusicIndex = visibleIndex;
+            event.dataTransfer.effectAllowed = "move";
+            event.dataTransfer.setData("text/plain", String(visibleIndex));
+            card.classList.add("dragging");
+        });
+        card.addEventListener("dragend", () => card.classList.remove("dragging"));
+        card.addEventListener("dragover", (event) => {
+            if (musicLibraryView === "playlist") event.preventDefault();
+        });
+        card.addEventListener("drop", (event) => {
+            event.preventDefault();
+            const from = Number(event.dataTransfer.getData("text/plain"));
+            const to = visibleIndex;
+            if (musicLibraryView !== "playlist" || !Number.isInteger(from) || from === to) return;
+            reorderMusicTrack(from, to);
+        });
+
+        const info = document.createElement("div");
+        info.className = "music-track-info";
+        const title = document.createElement("h5");
+        title.textContent = item.name;
+        info.append(title);
+        if (musicLibraryView === "history" && item.playedAt) {
+            const playedAt = document.createElement("small");
+            playedAt.textContent = new Date(item.playedAt).toLocaleString();
+            info.append(playedAt);
+        }
+
+        const actions = document.createElement("div");
+        actions.className = "music-track-actions";
+        const playBtn = document.createElement("button");
+        playBtn.type = "button";
+        playBtn.className = "music-track-select";
+        playBtn.textContent = "▶";
+        playBtn.setAttribute("aria-label", `Phát ${item.name}`);
+        playBtn.addEventListener("click", () => {
+            if (musicLibraryView === "playlist" && queueIndex >= 0) playMusicTrack(queueIndex);
+            else openMusicTrackFromLibrary(item);
+        });
+
+        const favoriteBtn = document.createElement("button");
+        favoriteBtn.type = "button";
+        const isFavorite = musicFavorites.some((favorite) => favorite.sourceUrl === item.sourceUrl);
+        favoriteBtn.textContent = isFavorite ? "♥" : "♡";
+        favoriteBtn.title = isFavorite ? "Bỏ yêu thích" : "Thêm vào yêu thích";
+        favoriteBtn.setAttribute("aria-label", favoriteBtn.title);
+        favoriteBtn.addEventListener("click", () => toggleMusicFavorite(item));
+
+        const removeBtn = document.createElement("button");
+        removeBtn.type = "button";
+        removeBtn.className = "music-track-remove";
+        removeBtn.textContent = musicLibraryView === "favorites" ? "Bỏ" : "✕";
+        removeBtn.setAttribute("aria-label", musicLibraryView === "favorites" ?
+            `Bỏ ${item.name} khỏi yêu thích` : `Xóa ${item.name} khỏi playlist`);
+        removeBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            if (musicLibraryView === "favorites") {
+                musicFavorites = musicFavorites.filter((favorite) => favorite.sourceUrl !== item.sourceUrl);
+                saveYouTubePlaylist();
+                renderMusicPlaylist();
+            } else if (musicLibraryView === "history") {
+                musicHistory = musicHistory.filter((entry) => entry.sourceUrl !== item.sourceUrl);
+                saveYouTubePlaylist();
+                renderMusicPlaylist();
+            } else {
+                removeMusicTrack(visibleIndex);
+            }
+        });
+
+        actions.append(playBtn, favoriteBtn, removeBtn);
+        card.append(info, actions);
+        musicPlaylistElement.append(card);
+    });
+}
+
+function toggleMusicFavorite(track) {
+    const existing = musicFavorites.some((item) => item.sourceUrl === track.sourceUrl);
+    musicFavorites = existing ?
+        musicFavorites.filter((item) => item.sourceUrl !== track.sourceUrl) :
+        [{ name: track.name, sourceUrl: track.sourceUrl }, ...musicFavorites].slice(0, 100);
+    saveYouTubePlaylist();
+    renderMusicPlaylist();
+}
+
+function reorderMusicTrack(from, to) {
+    const active = getActiveMusicPlaylist();
+    if (from < 0 || from >= active.tracks.length || to < 0 || to >= active.tracks.length) return;
+    const playingKey = currentMusicTrack?.key;
+    const [track] = active.tracks.splice(from, 1);
+    active.tracks.splice(to, 0, track);
+    currentMusicIndex = playingKey ? active.tracks.findIndex((item) => item.key === playingKey) : -1;
+    saveYouTubePlaylist();
+    renderMusicPlaylist();
+    updateMusicTransportControls();
+}
+
+function addMusicSearchResult(result, playNow) {
+    const sourceUrl = `https://www.youtube.com/watch?v=${result.video_id}`;
+    const parsed = parseYouTubeLink(sourceUrl);
+    if (!parsed) {
+        showToast("Video YouTube không hợp lệ.", "error");
+        return;
+    }
+
+    const track = { ...parsed, name: result.title || parsed.defaultName, sourceUrl };
+    const existingIndex = getActiveMusicPlaylist().tracks.findIndex((item) => item.key === parsed.key);
+    const index = existingIndex >= 0 ? existingIndex : addMusicTrackToQueue(track);
+    if (index < 0) return;
+    const added = existingIndex < 0;
+
+    if (playNow) {
+        musicLibraryView = "playlist";
+        renderMusicPlaylist();
+        playMusicTrack(index);
+    } else {
+        showToast(added ? "Đã thêm video vào danh sách phát." : "Video đã có trong danh sách phát.");
+    }
+}
+
+function renderMusicSearchResults(items) {
+    if (!musicSearchResults) return;
+    musicSearchResults.replaceChildren();
+    for (const result of items) {
+        if (!/^[A-Za-z0-9_-]{11}$/.test(result.video_id || "")) continue;
+        const row = document.createElement("li");
+        row.className = "music-search-result";
+
+        const thumbnail = document.createElement("img");
+        thumbnail.src = result.thumbnail_url || `https://i.ytimg.com/vi/${result.video_id}/mqdefault.jpg`;
+        thumbnail.alt = "";
+        thumbnail.loading = "lazy";
+
+        const info = document.createElement("div");
+        info.className = "music-search-result-info";
+        const title = document.createElement("strong");
+        title.textContent = result.title || "YouTube video";
+        const channel = document.createElement("small");
+        channel.textContent = result.channel || "YouTube";
+
+        const actions = document.createElement("div");
+        actions.className = "music-search-result-actions";
+        const playButton = document.createElement("button");
+        playButton.type = "button";
+        playButton.textContent = "▶ Phát";
+        playButton.addEventListener("click", () => addMusicSearchResult(result, true));
+        const queueButton = document.createElement("button");
+        queueButton.type = "button";
+        queueButton.textContent = "＋ Thêm";
+        queueButton.addEventListener("click", () => addMusicSearchResult(result, false));
+        actions.append(playButton, queueButton);
+        info.append(title, channel, actions);
+        row.append(thumbnail, info);
+        musicSearchResults.append(row);
+    }
+}
+
+function updateMusicShareControls() {
+    const isGroupChat = currentRoom.startsWith("group_");
+    const canShare = Boolean(
+        currentRoom &&
+        socket?.readyState === WebSocket.OPEN
+    );
+    if (musicShareButton) {
+        musicShareButton.disabled = !canShare || !currentMusicTrack;
+        musicShareButton.classList.toggle("hidden", musicSyncActive);
+        musicShareButton.textContent = isGroupChat ? "👥 Mời cả nhóm nghe/xem chung" : "👥 Mời nghe/xem chung";
+    }
+    if (musicLeaveShareButton) musicLeaveShareButton.classList.toggle("hidden", !musicSyncActive);
+    updateSharedTheaterPlaybackButton();
+    if (!musicShareStatus) return;
+    if (musicSyncActive) {
+        musicShareStatus.textContent = isGroupChat ?
+            "Đang nghe/xem chung trong nhóm. Thành viên đều có thể điều khiển." :
+            `Đang nghe/xem cùng ${currentTargetUser}. Cả hai đều có thể điều khiển.`;
+    } else if (!canShare) {
+        musicShareStatus.textContent = "Mở một cuộc trò chuyện để mời nghe/xem chung.";
+    } else if (!currentMusicTrack) {
+        musicShareStatus.textContent = "Phát một video YouTube trước khi gửi lời mời.";
+    } else {
+        musicShareStatus.textContent = isGroupChat ?
+            "Mời cả nhóm để tự động mở rạp xem chung cho thành viên đang trực tuyến." :
+            "Mời đối phương để tự động mở rạp xem chung trên cả hai thiết bị.";
+    }
+}
+
+function updateMusicTransportControls() {
+    if (musicStopButton) musicStopButton.disabled = !currentMusicTrack;
+    if (musicPreviousButton) musicPreviousButton.disabled = currentMusicIndex <= 0;
+    if (musicNextButton) musicNextButton.disabled = musicPlaylist.length < 2 ||
+        (!musicShuffle && musicRepeatMode !== "all" &&
+            (currentMusicIndex < 0 || currentMusicIndex >= musicPlaylist.length - 1));
+    if (musicToggleButton) musicToggleButton.disabled = !currentMusicTrack;
+    if (musicMiniTitle) musicMiniTitle.textContent = currentMusicTrack?.name || "Chưa phát nhạc";
+    if (musicMiniStatus) {
+        musicMiniStatus.textContent = musicPlaybackStatus?.textContent || "Mở trình phát để chọn video";
+    }
+    updateMusicPlaybackButtons();
+}
+
+function formatMusicTime(seconds) {
+    if (!Number.isFinite(seconds) || seconds < 0) return "0:00";
+    const total = Math.floor(seconds);
+    const minutes = Math.floor(total / 60);
+    return `${minutes}:${String(total % 60).padStart(2, "0")}`;
+}
+
+function updateMusicPlaybackButtons() {
+    const isPlaying = youtubePlayerReady && youtubePlayer?.getPlayerState() === 1;
+    const label = isPlaying ? "Ⅱ Tạm dừng" : "▶ Phát";
+    if (musicToggleButton) {
+        musicToggleButton.textContent = label;
+        musicToggleButton.setAttribute("aria-label", isPlaying ? "Tạm dừng" : "Phát");
+    }
+    if (musicMiniToggleButton) {
+        musicMiniToggleButton.textContent = isPlaying ? "Ⅱ" : "▶";
+        musicMiniToggleButton.setAttribute("aria-label", isPlaying ? "Tạm dừng" : "Phát");
+    }
+    updateSharedTheaterPlaybackButton();
+}
+
+function placeMusicPlayerFrame() {
+    if (!musicYouTubeFrame) return;
+    if (
+        sharedTheaterScreen &&
+        !sharedTheaterPanel?.classList.contains("hidden")
+    ) {
+        sharedTheaterScreen.append(musicYouTubeFrame);
+        return;
+    }
+    if (musicMiniVisible && musicMiniScreen) {
+        musicMiniScreen.append(musicYouTubeFrame);
+        return;
+    }
+    if (musicEmbedWrap && musicEmbedEmpty) {
+        musicEmbedWrap.insertBefore(musicYouTubeFrame, musicEmbedEmpty);
+    }
+}
+
+function setMusicMiniVisible(visible) {
+    if (visible && !currentMusicTrack) return;
+    musicMiniVisible = visible;
+    musicMiniPlayer?.classList.toggle("hidden", !visible);
+    if (visible) musicModal?.classList.add("hidden");
+    placeMusicPlayerFrame();
+    updateMusicTransportControls();
+}
+
+function updateMusicProgress() {
+    const duration = youtubePlayerReady && youtubePlayer ? youtubePlayer.getDuration() || 0 : 0;
+    const position = youtubePlayerReady && youtubePlayer ? youtubePlayer.getCurrentTime() || 0 : 0;
+    if (!musicSeeking) {
+        const value = duration > 0 ? Math.round((position / duration) * 1000) : 0;
+        if (musicProgressRange) musicProgressRange.value = String(value);
+        if (musicMiniProgress) musicMiniProgress.value = String(value);
+    }
+    if (musicCurrentTime) musicCurrentTime.textContent = formatMusicTime(position);
+    if (musicDuration) musicDuration.textContent = formatMusicTime(duration);
+    if (musicMiniTitle) musicMiniTitle.textContent = currentMusicTrack?.name || "Chưa phát nhạc";
+    if (musicMiniStatus) {
+        musicMiniStatus.textContent = musicPlaybackStatus?.textContent || "Mở trình phát để chọn video";
+    }
+    updateMusicPlaybackButtons();
+}
+
+function seekMusicToRange(range) {
+    if (!youtubePlayerReady || !youtubePlayer) return;
+    const duration = youtubePlayer.getDuration() || 0;
+    if (!duration) return;
+    const position = (Number(range.value) / 1000) * duration;
+    youtubePlayer.seekTo(position, true);
+    if (musicSyncActive) broadcastSharedPlaybackState(
+        youtubePlayer.getPlayerState() === 2 ? "paused" : "playing",
+    );
+    updateMusicProgress();
+}
+
+function toggleMusicPlayback() {
+    if (!currentMusicTrack) return;
+    if (musicSyncActive) {
+        toggleSharedPlayback();
+        return;
+    }
+    const state = youtubePlayerReady && youtubePlayer ? youtubePlayer.getPlayerState() : -1;
+    if (state === 1) {
+        youtubePlayer.pauseVideo();
+    } else if (state === 2) {
+        youtubePlayer.playVideo();
+    } else {
+        loadMusicInPlayer(currentMusicTrack, { playbackState: "playing" }).catch((error) => {
+            console.error("Không thể phát video:", error);
+            showMusicPlaybackError(error.message || "Không thể phát video.");
+        });
+    }
+}
+
+function playNextMusicTrack(ended = false) {
+    if (!musicPlaylist.length) return;
+    if (ended && musicRepeatMode === "one" && currentMusicIndex >= 0) {
+        playMusicTrack(currentMusicIndex);
+        return;
+    }
+    if (musicShuffle && musicPlaylist.length > 1) {
+        const choices = musicPlaylist.map((_, index) => index).filter((index) => index !== currentMusicIndex);
+        playMusicTrack(choices[Math.floor(Math.random() * choices.length)]);
+        return;
+    }
+    const nextIndex = currentMusicIndex + 1;
+    if (nextIndex < musicPlaylist.length) {
+        playMusicTrack(nextIndex);
+    } else if (musicRepeatMode === "all") {
+        playMusicTrack(0);
+    } else if (ended) {
+        if (musicPlaybackStatus) musicPlaybackStatus.textContent = "Đã phát hết playlist.";
+    }
+}
+
+function updateSharedTheaterPlaybackButton() {
+    if (!sharedTheaterPlayPauseButton) return;
+    const isPlaying = youtubePlayerReady && youtubePlayer?.getPlayerState() === 1;
+    sharedTheaterPlayPauseButton.textContent = isPlaying ? "Ⅱ Tạm dừng" : "▶ Phát";
+    sharedTheaterPlayPauseButton.setAttribute(
+        "aria-label",
+        isPlaying ? "Tạm dừng cho cả hai" : "Phát cho cả hai",
+    );
+    sharedTheaterPlayPauseButton.disabled = !currentMusicTrack;
+    if (sharedTheaterStopButton) sharedTheaterStopButton.disabled = !currentMusicTrack;
+    if (sharedTheaterParticipants) {
+        const participants = [...musicSharedParticipants];
+        sharedTheaterParticipants.textContent = participants.length > 1 ?
+            `Đang xem cùng: ${participants.join(", ")}` : "Chỉ bạn đang xem";
+    }
+}
+
+function setSharedTheaterVisible(visible) {
+    if (!sharedTheaterPanel) return;
+    sharedTheaterPanel.classList.toggle("hidden", !visible);
+    if (visible) {
+        musicModal?.classList.add("hidden");
+        musicMiniVisible = false;
+        musicMiniPlayer?.classList.add("hidden");
+        placeMusicPlayerFrame();
+        sharedTheaterPanel.classList.remove("is-collapsed");
+        if (sharedTheaterCollapseButton) {
+            sharedTheaterCollapseButton.textContent = "Thu nhỏ";
+            sharedTheaterCollapseButton.setAttribute("aria-expanded", "true");
+        }
+    } else {
+        placeMusicPlayerFrame();
+    }
+    if (sharedTheaterTitle) {
+        sharedTheaterTitle.textContent = currentMusicTrack?.name || "Đang chờ video...";
+    }
+    updateSharedTheaterPlaybackButton();
+}
+
+function clearMusicPlaybackDisplay(message) {
+    setSharedTheaterVisible(false);
+    if (musicYouTubeFrame) musicYouTubeFrame.classList.add("hidden");
+    if (musicEmbedEmpty) musicEmbedEmpty.classList.remove("hidden");
+    if (musicOpenSource) musicOpenSource.classList.add("hidden");
+    if (musicPlaybackStatus) musicPlaybackStatus.textContent = message;
+    updateSharedTheaterPlaybackButton();
+}
+
+function resetMusicSyncSession(notifyPartner = false) {
+    if (notifyPartner && pendingMusicInvite) sendMusicSignal({ action: "decline" });
+    if (notifyPartner && (musicSyncActive || outgoingMusicInvite)) {
+        sendMusicSignal({ action: "leave" });
+    }
+    setSharedTheaterVisible(false);
+    pendingMusicInvite = null;
+    if (musicInviteBanner) musicInviteBanner.classList.add("hidden");
+    musicSyncActive = false;
+    musicSyncRoom = "";
+    musicSyncLeader = "";
+    musicSharedParticipants.clear();
+    pendingMusicPlaybackCommand = null;
+    outgoingMusicInvite = false;
+    updateMusicShareControls();
+}
+
+function sendMusicSignal(data) {
+    if (socket?.readyState !== WebSocket.OPEN || !currentRoom) return false;
+    socket.send(JSON.stringify({ type: "music_sync", ...data }));
+    return true;
+}
+
+function getMusicSnapshot(action) {
+    let videoId = currentMusicTrack?.videoId || "";
+    if (!videoId && !currentMusicTrack?.playlistId && youtubePlayerReady && youtubePlayer) {
+        videoId = youtubePlayer.getVideoData()?.video_id || "";
+    }
+    const playlistId = currentMusicTrack?.playlistId || "";
+    const playerState = youtubePlayerReady && youtubePlayer ? youtubePlayer.getPlayerState() : -1;
+    const playbackState = playerState === 2 ? "paused" :
+        playerState === 0 || (playerState === -1 && youtubePlayerReady) ? "ended" : "playing";
+    const position = youtubePlayerReady && youtubePlayer ?
+        Math.max(0, Math.min(86400, youtubePlayer.getCurrentTime() || 0)) : 0;
+    return {
+        action,
+        video_id: videoId,
+        playlist_id: playlistId,
+        title: currentMusicTrack?.name || "YouTube",
+        position,
+        playback_state: playbackState,
+    };
+}
+
+function sendMusicState() {
+    if (!musicSyncActive || currentRoom !== musicSyncRoom) return;
+    if (sendMusicSignal(getMusicSnapshot("state"))) {
+        musicSyncLeader = currentUsername;
+        lastMusicHeartbeatAt = Date.now();
+    }
+}
+
+function markMusicPlaybackCommand(playbackState, force = false) {
+    if (!force && youtubePlayerReady && youtubePlayer) {
+        const playerState = youtubePlayer.getPlayerState();
+        if (
+            (playbackState === "playing" && playerState === 1) ||
+            (playbackState === "paused" && playerState === 2) ||
+            (playbackState === "ended" && [0, -1].includes(playerState))
+        ) {
+            return;
+        }
+    }
+    pendingMusicPlaybackCommand = {
+        playbackState,
+        expiresAt: Date.now() + 12000,
+        trackKey: currentMusicTrack?.key ||
+            `${currentMusicTrack?.videoId || ""}:${currentMusicTrack?.playlistId || ""}`,
+    };
+}
+
+function isPendingMusicPlaybackCommand() {
+    if (!pendingMusicPlaybackCommand) return false;
+    if (Date.now() >= pendingMusicPlaybackCommand.expiresAt) {
+        pendingMusicPlaybackCommand = null;
+        return false;
+    }
+    return true;
+}
+
+function consumeMusicPlaybackCommand(state) {
+    if (!isPendingMusicPlaybackCommand()) return false;
+    const expectedState = pendingMusicPlaybackCommand.playbackState;
+    const expectedTrackKey = pendingMusicPlaybackCommand.trackKey;
+    const actualTrackKey = currentMusicTrack?.key ||
+        `${currentMusicTrack?.videoId || ""}:${currentMusicTrack?.playlistId || ""}`;
+    if (expectedTrackKey !== actualTrackKey) return true;
+    const expectedVideoId = currentMusicTrack?.videoId;
+    const actualVideoId = youtubePlayerReady ? youtubePlayer?.getVideoData()?.video_id : "";
+    if (expectedVideoId && actualVideoId && expectedVideoId !== actualVideoId) return true;
+    const matchesExpectedState = (
+        (expectedState === "playing" && state === 1) ||
+        (expectedState === "paused" && state === 2) ||
+        (expectedState === "ended" && [0, -1].includes(state))
+    );
+    if (matchesExpectedState) pendingMusicPlaybackCommand = null;
+    return true;
+}
+
+function destroyYouTubePlayer() {
+    musicLoadGeneration++;
+    youtubePlayerInstanceGeneration++;
+    const playerToDestroy = youtubePlayer;
+    youtubePlayer = null;
+    youtubePlayerReady = false;
+    youtubePlayerPromise = null;
+    pendingMusicPlaybackCommand = null;
+    lastObservedMusicTime = null;
+    if (youtubeBufferingTimeoutId !== null) {
+        window.clearTimeout(youtubeBufferingTimeoutId);
+        youtubeBufferingTimeoutId = null;
+    }
+    if (playerToDestroy) {
+        try {
+            playerToDestroy.destroy();
+        } catch (error) {
+            console.error("Không thể đóng trình phát YouTube:", error);
+        }
+    }
+    if (musicYouTubeFrame) {
+        const playerPlaceholder = document.createElement("div");
+        playerPlaceholder.id = "music-youtube-player";
+        musicYouTubeFrame.replaceChildren(playerPlaceholder);
+    }
+}
+
+function broadcastSharedPlaybackState(playbackState) {
+    if (!musicSyncActive) return;
+    const snapshot = getMusicSnapshot("state");
+    snapshot.playback_state = playbackState;
+    markMusicPlaybackCommand(playbackState);
+    sendMusicSignal(snapshot);
+    musicSyncLeader = currentUsername;
+    lastMusicHeartbeatAt = Date.now();
+}
+
+function toggleSharedPlayback() {
+    if (!musicSyncActive || !currentMusicTrack) return;
+    const playerState = youtubePlayerReady && youtubePlayer ? youtubePlayer.getPlayerState() : -1;
+    const isPlaying = playerState === 1;
+    const playbackState = isPlaying ? "paused" : "playing";
+    broadcastSharedPlaybackState(playbackState);
+    if (playbackState === "playing" && youtubePlayerReady && youtubePlayer) {
+        if ([0, 5, -1].includes(playerState)) {
+            loadMusicInPlayer(currentMusicTrack, { position: 0, playbackState }).catch((error) => {
+                console.error("Không thể tiếp tục phát video chung:", error);
+                showMusicPlaybackError(error.message || "Không thể phát video.");
+            });
+        } else {
+            youtubePlayer.playVideo();
+        }
+    } else if (playbackState === "paused" && youtubePlayerReady && youtubePlayer) {
+        youtubePlayer.pauseVideo();
+    } else {
+        loadMusicInPlayer(currentMusicTrack, { playbackState }).catch((error) => {
+            console.error("Không thể điều khiển phát chung:", error);
+            showMusicPlaybackError(error.message || "Không thể điều khiển video.");
+        });
+    }
+    updateSharedTheaterPlaybackButton();
+}
+
+function stopSharedPlayback() {
+    if (!musicSyncActive || !currentMusicTrack) return;
+    broadcastSharedPlaybackState("ended");
+    destroyYouTubePlayer();
+    lastObservedMusicTime = 0;
+    clearMusicPlaybackDisplay("Đã dừng phát trên tất cả thiết bị.");
+}
+
+function showMusicPlaybackError(message) {
+    musicPlaybackError = message;
+    if (musicPlaybackStatus) {
+        musicPlaybackStatus.textContent = message;
+        musicPlaybackStatus.classList.add("error");
+    }
+    if (musicFeedback) {
+        musicFeedback.textContent = message;
+        musicFeedback.classList.add("error");
+    }
+}
+
+function clearMusicPlaybackError() {
+    musicPlaybackError = "";
+    if (musicPlaybackStatus) musicPlaybackStatus.classList.remove("error");
+    if (musicFeedback) {
+        musicFeedback.textContent = "";
+        musicFeedback.classList.remove("error");
+    }
+}
+
+function setMusicPlaybackStatus(message) {
+    if (!musicPlaybackError && musicPlaybackStatus) musicPlaybackStatus.textContent = message;
+    if (!musicPlaybackError && musicMiniStatus) musicMiniStatus.textContent = message;
+}
+
+function createYouTubePlayerFrame(track) {
+    const target = document.getElementById("music-youtube-player");
+    if (!target) throw new Error("Không tìm thấy khung phát video.");
+    if (!track.videoId && !track.playlistId) {
+        throw new Error("Lời mời không có video hoặc playlist YouTube hợp lệ.");
+    }
+
+    const iframe = document.createElement("iframe");
+    iframe.id = "music-youtube-player";
+    iframe.title = "Trình phát YouTube";
+    iframe.width = "100%";
+    iframe.height = "100%";
+    iframe.setAttribute("allow", "autoplay; encrypted-media; picture-in-picture");
+    iframe.setAttribute("allowfullscreen", "");
+    iframe.setAttribute("referrerpolicy", "origin");
+
+    const videoUrl = track.videoId ?
+        new URL(`/embed/${encodeURIComponent(track.videoId)}`, "https://www.youtube.com") :
+        new URL("/embed/videoseries", "https://www.youtube.com");
+    videoUrl.searchParams.set("autoplay", "1");
+    videoUrl.searchParams.set("controls", "1");
+    videoUrl.searchParams.set("enablejsapi", "1");
+    videoUrl.searchParams.set("origin", location.origin);
+    videoUrl.searchParams.set("playsinline", "1");
+    videoUrl.searchParams.set("rel", "0");
+    videoUrl.searchParams.set("widget_referrer", location.href);
+    if (track.playlistId) videoUrl.searchParams.set("list", track.playlistId);
+
+    iframe.src = videoUrl.href;
+    target.replaceWith(iframe);
+    return iframe;
+}
+
+function loadYouTubeApi() {
+    if (window.YT?.Player) return Promise.resolve(window.YT);
+    if (!youtubeApiPromise) {
+        youtubeApiPromise = new Promise((resolve, reject) => {
+            const timeoutId = window.setTimeout(
+                () => reject(new Error("YouTube không phản hồi. Hãy kiểm tra kết nối Internet rồi thử lại.")),
+                YOUTUBE_PLAYER_TIMEOUT_MS,
+            );
+            const previousCallback = window.onYouTubeIframeAPIReady;
+            window.onYouTubeIframeAPIReady = () => {
+                window.clearTimeout(timeoutId);
+                try {
+                    if (typeof previousCallback === "function") previousCallback();
+                } finally {
+                    resolve(window.YT);
+                }
+            };
+            const script = document.createElement("script");
+            script.src = "https://www.youtube.com/iframe_api";
+            script.onerror = () => {
+                window.clearTimeout(timeoutId);
+                reject(new Error("Không thể tải YouTube. Kiểm tra kết nối Internet hoặc thử mở video trực tiếp."));
+            };
+            document.head.append(script);
+        }).catch((error) => {
+            youtubeApiPromise = null;
+            throw error;
+        });
+    }
+    return youtubeApiPromise;
+}
+
+function ensureYouTubePlayer() {
+    if (youtubePlayerReady && youtubePlayer) return Promise.resolve(youtubePlayer);
+    if (youtubePlayerPromise) return youtubePlayerPromise;
+    const ensureGeneration = youtubePlayerInstanceGeneration;
+    youtubePlayerPromise = loadYouTubeApi().then((YT) => new Promise((resolve, reject) => {
+        const timeoutId = window.setTimeout(
+            () => reject(new Error("YouTube chưa tạo được trình phát. Hãy thử tải lại hoặc mở video trên YouTube.")),
+            YOUTUBE_PLAYER_TIMEOUT_MS,
+        );
+        if (ensureGeneration !== youtubePlayerInstanceGeneration) {
+            window.clearTimeout(timeoutId);
+            resolve(null);
+            return;
+        }
+        const playerFrame = createYouTubePlayerFrame(currentMusicTrack || {});
+        const playerInstanceGeneration = ++youtubePlayerInstanceGeneration;
+        youtubePlayer = new YT.Player(playerFrame, {
+            events: {
+                onReady: (event) => {
+                    window.clearTimeout(timeoutId);
+                    if (playerInstanceGeneration !== youtubePlayerInstanceGeneration) {
+                        resolve(event.target);
+                        return;
+                    }
+                    youtubePlayerReady = true;
+                    const iframe = event.target.getIframe();
+                    iframe.title = "Trình phát YouTube";
+                    iframe.setAttribute("allow", "autoplay; encrypted-media; picture-in-picture");
+                    iframe.setAttribute("allowfullscreen", "");
+                    setMusicPlaybackStatus("Đã kết nối YouTube; đang tải video...");
+                    resolve(event.target);
+                },
+                onAutoplayBlocked: () => {
+                    setMusicPlaybackStatus("Trình duyệt chặn tự phát. Hãy nhấn Play trong khung video.");
+                },
+                onStateChange: (event) => {
+                    if (playerInstanceGeneration !== youtubePlayerInstanceGeneration) return;
+                    if (youtubeBufferingTimeoutId !== null) {
+                        window.clearTimeout(youtubeBufferingTimeoutId);
+                        youtubeBufferingTimeoutId = null;
+                    }
+                    if (event.data === YT.PlayerState.PLAYING) {
+                        clearMusicPlaybackError();
+                        setMusicPlaybackStatus("Đang phát qua YouTube...");
+                    } else if (event.data === YT.PlayerState.BUFFERING) {
+                        setMusicPlaybackStatus("Đang tải video từ YouTube...");
+                        youtubeBufferingTimeoutId = window.setTimeout(() => {
+                            youtubeBufferingTimeoutId = null;
+                            if (youtubePlayer?.getPlayerState() === YT.PlayerState.BUFFERING) {
+                                setMusicPlaybackStatus("Video tải quá lâu. Kiểm tra mạng hoặc chọn “Mở trên YouTube”.");
+                            }
+                        }, 12000);
+                    } else if (event.data === YT.PlayerState.PAUSED) {
+                        setMusicPlaybackStatus("Đã tạm dừng.");
+                    } else if (event.data === YT.PlayerState.ENDED) {
+                        setMusicPlaybackStatus("Video đã phát xong.");
+                    }
+                    updateSharedTheaterPlaybackButton();
+                    updateMusicPlaybackButtons();
+                    lastObservedMusicTime = youtubePlayer.getCurrentTime() || 0;
+                    if (
+                        !consumeMusicPlaybackCommand(event.data) &&
+                        [YT.PlayerState.PLAYING, YT.PlayerState.PAUSED, YT.PlayerState.ENDED].includes(event.data)
+                    ) {
+                        sendMusicState();
+                    }
+                    if (event.data === YT.PlayerState.ENDED) {
+                        if (!musicSyncActive || musicSyncLeader === currentUsername) {
+                            destroyYouTubePlayer();
+                            lastObservedMusicTime = 0;
+                            playNextMusicTrack(true);
+                            if (
+                                currentMusicIndex >= musicPlaylist.length - 1 &&
+                                musicRepeatMode !== "all" &&
+                                musicPlaybackStatus
+                            ) {
+                                clearMusicPlaybackDisplay("Video đã phát xong.");
+                            }
+                        }
+                    }
+                },
+                onError: (event) => {
+                    window.clearTimeout(timeoutId);
+                    if (playerInstanceGeneration !== youtubePlayerInstanceGeneration) return;
+                    const reason = event.data === 101 || event.data === 150 ?
+                        "Chủ video không cho phép phát trong khung nhúng." :
+                        event.data === 153 ? "YouTube không nhận được thông tin trang nhúng. Hãy tải lại trang rồi thử lại." :
+                            event.data === 100 ? "Video không tồn tại, đã bị xóa hoặc đang ở chế độ riêng tư." :
+                            "YouTube không thể phát nội dung này.";
+                    const message = `${reason} Hãy chọn “Mở trên YouTube” hoặc thử video khác (mã ${event.data}).`;
+                    showMusicPlaybackError(message);
+                    reject(new Error(message));
+                },
+            },
+        });
+    })).catch((error) => {
+        youtubePlayerPromise = null;
+        throw error;
+    });
+    return youtubePlayerPromise;
+}
+
+async function loadMusicInPlayer(track, { position = 0, playbackState = "playing" } = {}) {
+    const loadGeneration = ++musicLoadGeneration;
+    markMusicPlaybackCommand(playbackState, true);
+    if (sharedTheaterTitle && musicSyncActive) sharedTheaterTitle.textContent = track.name;
+    if (musicYouTubeFrame) musicYouTubeFrame.classList.remove("hidden");
+    if (musicEmbedEmpty) musicEmbedEmpty.classList.add("hidden");
+    if (musicOpenSource) {
+        musicOpenSource.href = track.sourceUrl ||
+            (track.videoId ? `https://www.youtube.com/watch?v=${encodeURIComponent(track.videoId)}` : "");
+        musicOpenSource.classList.toggle("hidden", !track.sourceUrl && !track.videoId);
+    }
+    if (musicTrackName) musicTrackName.textContent = track.name;
+    clearMusicPlaybackError();
+    if (musicPlaybackStatus) {
+        musicPlaybackStatus.textContent = "Đang kết nối với YouTube...";
+    }
+    updateMusicTransportControls();
+    updateMusicShareControls();
+    const player = await ensureYouTubePlayer();
+    const requestedTrackKey = track.key ||
+        `${track.videoId || ""}:${track.playlistId || ""}`;
+    const activeTrackKey = currentMusicTrack?.key ||
+        `${currentMusicTrack?.videoId || ""}:${currentMusicTrack?.playlistId || ""}`;
+    if (!player || loadGeneration !== musicLoadGeneration || requestedTrackKey !== activeTrackKey) return;
+    markMusicPlaybackCommand(playbackState, true);
+    lastObservedMusicTime = position;
+    if (playbackState === "ended") {
+        player.stopVideo();
+    } else if (track.videoId) {
+        if (playbackState === "playing") {
+            player.loadVideoById({ videoId: track.videoId, startSeconds: position });
+        } else {
+            player.cueVideoById({ videoId: track.videoId, startSeconds: position });
+        }
+    } else if (track.playlistId) {
+        const options = { listType: "playlist", list: track.playlistId, index: 0 };
+        if (playbackState === "playing") player.loadPlaylist(options);
+        else player.cuePlaylist(options);
+        if (playbackState === "paused" && position > 0) {
+            window.setTimeout(() => player.seekTo(position, true), 1200);
+        }
+    }
+    if (playbackState === "paused" && track.videoId) {
+        window.setTimeout(() => player.pauseVideo(), 600);
+    }
+}
+
+async function playMusicTrack(index) {
+    if (index < 0 || index >= musicPlaylist.length) return;
+    currentMusicIndex = index;
+    currentMusicTrack = musicPlaylist[index];
+    addMusicHistory(currentMusicTrack);
+    renderMusicPlaylist();
+    updateMusicShareControls();
+    updateMusicTransportControls();
+    try {
+        await loadMusicInPlayer(currentMusicTrack);
+        if (musicSyncActive) sendMusicState();
+    } catch (error) {
+        console.error("Không thể phát nội dung YouTube:", error);
+        if (musicPlaybackStatus) musicPlaybackStatus.textContent = error.message || "Không thể phát nội dung YouTube.";
+    }
+}
+
+function applyRemoteMusicState(data) {
+    if (!musicSyncActive || currentRoom !== musicSyncRoom) return;
+    const stateGeneration = ++remoteMusicStateGeneration;
+    const incomingKey = `${data.video_id || ""}:${data.playlist_id || ""}`;
+    const activeKey = currentMusicTrack?.key ||
+        `${currentMusicTrack?.videoId || ""}:${currentMusicTrack?.playlistId || ""}`;
+    const trackChanged = incomingKey !== activeKey;
+    const track = {
+        key: incomingKey,
+        videoId: data.video_id || "",
+        playlistId: data.playlist_id || "",
+        name: data.title || "YouTube",
+        sourceUrl: data.video_id ?
+            `https://www.youtube.com/watch?v=${encodeURIComponent(data.video_id)}` :
+            `https://www.youtube.com/playlist?list=${encodeURIComponent(data.playlist_id)}`,
+    };
+    if (trackChanged) {
+        currentMusicTrack = track;
+        currentMusicIndex = addMusicTrackToQueue(track);
+        addMusicHistory(track);
+        renderMusicPlaylist();
+        loadMusicInPlayer(track, {
+            position: data.position,
+            playbackState: data.playback_state,
+        }).catch((error) => console.error("Không thể đồng bộ trình phát:", error));
+        return;
+    }
+    updateMusicShareControls();
+    musicSyncLeader = data.sender;
+    lastMusicHeartbeatAt = Date.now();
+    if (data.playback_state === "ended") {
+        markMusicPlaybackCommand("ended", true);
+        destroyYouTubePlayer();
+        lastObservedMusicTime = 0;
+        clearMusicPlaybackDisplay("Đã dừng phát trên tất cả thiết bị.");
+        return;
+    }
+    if (musicYouTubeFrame) musicYouTubeFrame.classList.remove("hidden");
+    if (musicEmbedEmpty) musicEmbedEmpty.classList.add("hidden");
+    if (musicPlaybackError && !trackChanged) return;
+
+    markMusicPlaybackCommand(data.playback_state, trackChanged);
+    ensureYouTubePlayer().then((player) => {
+        if (
+            !player ||
+            stateGeneration !== remoteMusicStateGeneration ||
+            !musicSyncActive ||
+            currentRoom !== musicSyncRoom
+        ) return;
+        const currentPosition = player.getCurrentTime() || 0;
+        const currentState = player.getPlayerState();
+        const positionDifference = Math.abs(currentPosition - data.position);
+        const needsSeek = data.playback_state === "playing" ?
+            positionDifference > 2 :
+            positionDifference > 0.25;
+        if (trackChanged || currentState < 0 || currentState === 5) {
+            loadMusicInPlayer(track, {
+                position: data.position,
+                playbackState: data.playback_state,
+            }).catch((error) => console.error("Không thể đồng bộ trình phát:", error));
+        } else {
+            if (needsSeek) player.seekTo(data.position, true);
+            if (data.playback_state === "playing" && currentState !== 1) player.playVideo();
+            if (data.playback_state === "paused" && currentState !== 2) player.pauseVideo();
+        }
+    }).catch((error) => {
+        console.error("Không thể đồng bộ trình phát YouTube:", error);
+        showMusicPlaybackError(error.message || "Không tải được YouTube. Hãy kiểm tra kết nối rồi thử lại.");
+    });
+}
+
+function handleMusicSyncEvent(data) {
+    if (data.sender === currentUsername) return;
+    if (data.action === "invite") {
+        pendingMusicInvite = null;
+        if (musicInviteBanner) musicInviteBanner.classList.add("hidden");
+        musicSyncActive = true;
+        musicSyncRoom = currentRoom;
+        musicSyncLeader = data.sender;
+        musicSharedParticipants = new Set([data.sender, currentUsername]);
+        outgoingMusicInvite = false;
+        currentMusicTrack = {
+            key: `${data.video_id || ""}:${data.playlist_id || ""}`,
+            videoId: data.video_id || "",
+            playlistId: data.playlist_id || "",
+            name: data.title || "YouTube",
+            sourceUrl: data.video_id ?
+                `https://www.youtube.com/watch?v=${encodeURIComponent(data.video_id)}` :
+                `https://www.youtube.com/playlist?list=${encodeURIComponent(data.playlist_id)}`,
+        };
+        currentMusicIndex = addMusicTrackToQueue(currentMusicTrack);
+        renderMusicPlaylist();
+        setSharedTheaterVisible(true);
+        updateMusicShareControls();
+        loadMusicInPlayer(currentMusicTrack, {
+            position: data.position,
+            playbackState: data.playback_state,
+        }).catch((error) => {
+            console.error("Không thể mở rạp xem chung:", error);
+            showMusicPlaybackError(error.message || "Không thể mở video được chia sẻ.");
+        });
+        if (!sendMusicSignal({ action: "join" }) && musicShareStatus) {
+            musicShareStatus.textContent = "Không gửi được xác nhận tham gia. Hãy thử kết nối lại.";
+        }
+        return;
+    }
+    if (data.action === "decline" && (data.sender === currentTargetUser || currentRoom.startsWith("group_"))) {
+        if (musicShareStatus) musicShareStatus.textContent = `${data.sender} chưa tham gia nghe/xem chung.`;
+        outgoingMusicInvite = false;
+        return;
+    }
+    if (data.action === "join") {
+        if (musicSyncActive && currentRoom === musicSyncRoom) {
+            musicSharedParticipants.add(currentUsername);
+            musicSharedParticipants.add(data.sender);
+            updateSharedTheaterPlaybackButton();
+        }
+        if (!outgoingMusicInvite) return;
+        musicSharedParticipants.add(currentUsername);
+        musicSharedParticipants.add(data.sender);
+        outgoingMusicInvite = false;
+        musicSyncActive = true;
+        musicSyncRoom = currentRoom;
+        musicSyncLeader = data.sender;
+        setSharedTheaterVisible(true);
+        updateMusicShareControls();
+        sendMusicState();
+        return;
+    }
+    if (data.action === "state") {
+        musicSharedParticipants.add(data.sender);
+        updateSharedTheaterPlaybackButton();
+        if (pendingMusicInvite?.sender === data.sender && !musicSyncActive) {
+            pendingMusicInvite = data;
+            if (musicInviteDescription) {
+                musicInviteDescription.textContent = `${data.sender} đang phát “${data.title}”. Bạn có thể tham gia bất cứ lúc nào.`;
+            }
+        }
+        if (musicSyncActive && currentRoom === musicSyncRoom) {
+            if (sharedTheaterTitle) sharedTheaterTitle.textContent = data.title || "YouTube";
+            applyRemoteMusicState(data);
+        }
+        return;
+    }
+    if (data.action === "leave" && pendingMusicInvite?.sender === data.sender) {
+        pendingMusicInvite = null;
+        if (musicInviteBanner) musicInviteBanner.classList.add("hidden");
+        return;
+    }
+    if (data.action === "leave" && musicSyncActive && currentRoom === musicSyncRoom) {
+        musicSharedParticipants.delete(data.sender);
+        updateSharedTheaterPlaybackButton();
+        if (currentRoom.startsWith("group_")) {
+            if (musicShareStatus) musicShareStatus.textContent = `${data.sender} đã rời rạp xem chung.`;
+            return;
+        }
+        musicSyncActive = false;
+        musicSyncRoom = "";
+        musicSyncLeader = "";
+        setSharedTheaterVisible(false);
+        updateMusicShareControls();
+        if (musicShareStatus) musicShareStatus.textContent = `${data.sender} đã rời phiên nghe/xem chung. Nhạc của bạn vẫn tiếp tục phát.`;
+    }
+}
+
+if (musicShareButton) {
+    musicShareButton.addEventListener("click", () => {
+        if (!currentMusicTrack) return;
+        if (!sendMusicSignal(getMusicSnapshot("invite"))) {
+            if (musicShareStatus) musicShareStatus.textContent = "Hãy kết nối lại cuộc trò chuyện rồi thử mời lại.";
+            return;
+        }
+        outgoingMusicInvite = true;
+        musicSharedParticipants = new Set([currentUsername]);
+        if (!currentRoom.startsWith("group_")) {
+            musicSyncActive = true;
+            musicSyncRoom = currentRoom;
+            musicSyncLeader = currentUsername;
+        }
+        setSharedTheaterVisible(true);
+        updateMusicShareControls();
+        if (musicShareStatus) {
+            musicShareStatus.textContent = currentRoom.startsWith("group_") ?
+                "Đã mời thành viên đang trực tuyến trong nhóm xem chung." :
+                `Đã gửi lời mời nghe/xem chung cho ${currentTargetUser}.`;
+        }
+    });
+}
+
+if (musicLeaveShareButton) {
+    musicLeaveShareButton.addEventListener("click", () => {
+        sendMusicSignal({ action: "leave" });
+        musicSharedParticipants.delete(currentUsername);
+        musicSyncActive = false;
+        musicSyncRoom = "";
+        musicSyncLeader = "";
+        setSharedTheaterVisible(false);
+        updateMusicShareControls();
+        if (musicShareStatus) musicShareStatus.textContent = "Đã rời nghe/xem chung; nhạc của bạn vẫn tiếp tục phát.";
+    });
+}
+
+sharedTheaterCollapseButton?.addEventListener("click", () => {
+    const collapsed = sharedTheaterPanel?.classList.toggle("is-collapsed") || false;
+    sharedTheaterCollapseButton.textContent = collapsed ? "Mở rộng" : "Thu nhỏ";
+    sharedTheaterCollapseButton.setAttribute("aria-expanded", String(!collapsed));
+});
+sharedTheaterLeaveButton?.addEventListener("click", () => musicLeaveShareButton?.click());
+sharedTheaterPlayPauseButton?.addEventListener("click", toggleSharedPlayback);
+sharedTheaterStopButton?.addEventListener("click", stopSharedPlayback);
+
+if (musicInviteAcceptButton) {
+    musicInviteAcceptButton.addEventListener("click", () => {
+        if (!pendingMusicInvite || !currentTargetUser) return;
+        const invite = pendingMusicInvite;
+        pendingMusicInvite = null;
+        if (musicInviteBanner) musicInviteBanner.classList.add("hidden");
+        musicSyncActive = true;
+        musicSyncRoom = currentRoom;
+        musicSyncLeader = invite.sender;
+        outgoingMusicInvite = false;
+        musicSharedParticipants = new Set([invite.sender, currentUsername]);
+        setSharedTheaterVisible(true);
+        const track = {
+            key: `${invite.video_id || ""}:${invite.playlist_id || ""}`,
+            videoId: invite.video_id || "",
+            playlistId: invite.playlist_id || "",
+            name: invite.title || "YouTube",
+            sourceUrl: invite.video_id ?
+                `https://www.youtube.com/watch?v=${encodeURIComponent(invite.video_id)}` :
+                `https://www.youtube.com/playlist?list=${encodeURIComponent(invite.playlist_id)}`,
+        };
+        currentMusicTrack = track;
+        currentMusicIndex = addMusicTrackToQueue(track);
+        renderMusicPlaylist();
+        updateMusicShareControls();
+        loadMusicInPlayer(track, {
+            position: invite.position,
+            playbackState: invite.playback_state,
+        }).catch((error) => {
+            console.error("Không thể tham gia phiên nghe/xem chung:", error);
+            showMusicPlaybackError(error.message || "Không thể tải video. Hãy thử mở video trực tiếp trên YouTube.");
+        });
+        sendMusicSignal({ action: "join" });
+    });
+}
+
+if (musicInviteDeclineButton) {
+    musicInviteDeclineButton.addEventListener("click", () => {
+        if (pendingMusicInvite) sendMusicSignal({ action: "decline" });
+        pendingMusicInvite = null;
+        if (musicInviteBanner) musicInviteBanner.classList.add("hidden");
+    });
+}
+
+window.setInterval(() => {
+    updateMusicProgress();
+    if (!youtubePlayerReady || !youtubePlayer) return;
+    const now = Date.now();
+    const position = youtubePlayer.getCurrentTime() || 0;
+    const state = youtubePlayer.getPlayerState();
+    if (
+        musicSyncActive &&
+        !isPendingMusicPlaybackCommand() &&
+        lastObservedMusicTime !== null &&
+        state !== 1 &&
+        Math.abs(position - lastObservedMusicTime) > 2
+    ) {
+        sendMusicState();
+    } else if (
+        musicSyncActive &&
+        musicSyncLeader === currentUsername &&
+        state === 1 &&
+        now - lastMusicHeartbeatAt >= 5000
+    ) {
+        sendMusicState();
+    }
+    lastObservedMusicTime = position;
+}, 1000);
+
+function removeMusicTrack(index) {
+    musicPlaylist.splice(index, 1);
+    if (currentMusicIndex === index) {
+        if (musicSyncActive) sendMusicSignal({ ...getMusicSnapshot("state"), playback_state: "ended" });
+        currentMusicIndex = -1;
+        currentMusicTrack = null;
+        if (youtubePlayerReady && youtubePlayer) youtubePlayer.stopVideo();
+        if (musicYouTubeFrame) musicYouTubeFrame.classList.add("hidden");
+        if (musicEmbedEmpty) musicEmbedEmpty.classList.remove("hidden");
+        if (musicOpenSource) musicOpenSource.classList.add("hidden");
+        if (musicTrackName) musicTrackName.textContent = "Chưa chọn bài hát";
+        if (musicPlaybackStatus) musicPlaybackStatus.textContent = "Chọn link đã lưu hoặc dán link mới.";
+    } else if (currentMusicIndex > index) {
+        currentMusicIndex--;
+    }
+    saveYouTubePlaylist();
+    renderMusicPlaylist();
+    updateMusicTransportControls();
+    updateMusicShareControls();
+}
+
+function loadYouTubePlaylist(username) {
+    musicPlaylist = [];
+    musicLibrary = [{ id: "default", name: "Danh sách của tôi", tracks: [] }];
+    activeMusicPlaylistId = "default";
+    musicFavorites = [];
+    musicHistory = [];
+    musicShuffle = false;
+    musicRepeatMode = "off";
+    musicLibraryView = "playlist";
+    currentMusicIndex = -1;
+    currentMusicTrack = null;
+    if (musicYouTubeFrame) {
+        musicYouTubeFrame.classList.add("hidden");
+    }
+    if (youtubePlayerReady && youtubePlayer) youtubePlayer.stopVideo();
+    if (musicEmbedEmpty) musicEmbedEmpty.classList.remove("hidden");
+    if (musicOpenSource) musicOpenSource.classList.add("hidden");
+    if (musicTrackName) musicTrackName.textContent = "Chưa chọn bài hát";
+    if (musicPlaybackStatus) musicPlaybackStatus.textContent = "Chọn link đã lưu hoặc dán link mới.";
+    if (musicFeedback) {
+        musicFeedback.textContent = "";
+        musicFeedback.classList.remove("error");
+    }
+    try {
+        const storedText = localStorage.getItem(musicStorageKey(username)) ||
+            localStorage.getItem(legacyMusicStorageKey(username)) || "[]";
+        const stored = JSON.parse(storedText);
+        if (Array.isArray(stored)) {
+            musicLibrary[0].tracks = normalizeMusicTracks(stored);
+        } else if (stored && typeof stored === "object") {
+            const playlists = Array.isArray(stored.playlists) ? stored.playlists : [];
+            musicLibrary = playlists.slice(0, 30).flatMap((playlist, index) => {
+                if (!playlist || typeof playlist.name !== "string") return [];
+                return [{
+                    id: typeof playlist.id === "string" ? playlist.id : `playlist-${index}`,
+                    name: playlist.name.slice(0, 40),
+                    tracks: normalizeMusicTracks(playlist.tracks),
+                }];
+            });
+            if (!musicLibrary.length) musicLibrary = [{ id: "default", name: "Danh sách của tôi", tracks: [] }];
+            activeMusicPlaylistId = musicLibrary.some((playlist) => playlist.id === stored.activePlaylistId) ?
+                stored.activePlaylistId : musicLibrary[0].id;
+            musicFavorites = normalizeMusicTracks(stored.favorites);
+            musicHistory = normalizeMusicHistory(stored.history);
+            musicShuffle = stored.shuffle === true;
+            musicRepeatMode = ["off", "all", "one"].includes(stored.repeatMode) ? stored.repeatMode : "off";
+        }
+        getActiveMusicPlaylist();
+    } catch (err) {
+        console.error("Lỗi tải playlist YouTube:", err);
+    }
+    if (musicMiniPlayer) musicMiniPlayer.classList.add("hidden");
+    musicMiniVisible = false;
+    renderMusicPlaylist();
+    updateMusicTransportControls();
+    updateMusicShareControls();
+}
+
+musicLibrarySelect?.addEventListener("change", () => {
+    const activeKey = currentMusicTrack?.key;
+    activeMusicPlaylistId = musicLibrarySelect.value;
+    getActiveMusicPlaylist();
+    currentMusicIndex = activeKey ? musicPlaylist.findIndex((track) => track.key === activeKey) : -1;
+    musicLibraryView = "playlist";
+    saveYouTubePlaylist();
+    renderMusicPlaylist();
+    updateMusicTransportControls();
+});
+
+musicCreatePlaylistForm?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const name = musicNewPlaylistName?.value.trim();
+    if (!name) return;
+    if (musicLibrary.length >= 30) {
+        showToast("Thư viện đã đạt giới hạn 30 playlist.", "error");
+        return;
+    }
+    const playlist = {
+        id: `playlist-${crypto.randomUUID()}`,
+        name: name.slice(0, 40),
+        tracks: [],
+    };
+    musicLibrary.push(playlist);
+    activeMusicPlaylistId = playlist.id;
+    musicLibraryView = "playlist";
+    if (musicNewPlaylistName) musicNewPlaylistName.value = "";
+    saveYouTubePlaylist();
+    renderMusicPlaylist();
+});
+
+document.querySelectorAll("[data-music-library-view]").forEach((button) => {
+    button.addEventListener("click", () => {
+        musicLibraryView = button.dataset.musicLibraryView || "playlist";
+        renderMusicPlaylist();
+    });
+});
+
+musicShuffleButton?.addEventListener("click", () => {
+    musicShuffle = !musicShuffle;
+    saveYouTubePlaylist();
+    renderMusicPlaylist();
+    updateMusicTransportControls();
+});
+
+musicRepeatButton?.addEventListener("click", () => {
+    musicRepeatMode = musicRepeatMode === "off" ? "all" :
+        musicRepeatMode === "all" ? "one" : "off";
+    saveYouTubePlaylist();
+    renderMusicPlaylist();
+    updateMusicTransportControls();
+});
+
+musicToggleButton?.addEventListener("click", toggleMusicPlayback);
+musicMiniToggleButton?.addEventListener("click", toggleMusicPlayback);
+musicMiniPreviousButton?.addEventListener("click", () => {
+    if (currentMusicIndex > 0) playMusicTrack(currentMusicIndex - 1);
+});
+musicMiniNextButton?.addEventListener("click", () => playNextMusicTrack(false));
+musicMiniExpandButton?.addEventListener("click", () => {
+    setMusicMiniVisible(false);
+    musicModal?.classList.remove("hidden");
+    if (!musicSyncActive) placeMusicPlayerFrame();
+});
+musicMiniCloseButton?.addEventListener("click", () => {
+    musicStopButton?.click();
+    setMusicMiniVisible(false);
+});
+musicMinimizeButton?.addEventListener("click", () => setMusicMiniVisible(true));
+
+for (const range of [musicProgressRange, musicMiniProgress]) {
+    range?.addEventListener("input", () => {
+        musicSeeking = true;
+        const duration = youtubePlayerReady && youtubePlayer ? youtubePlayer.getDuration() || 0 : 0;
+        const preview = (Number(range.value) / 1000) * duration;
+        if (musicCurrentTime) musicCurrentTime.textContent = formatMusicTime(preview);
+    });
+    range?.addEventListener("change", () => {
+        seekMusicToRange(range);
+        musicSeeking = false;
+        updateMusicProgress();
+    });
+}
+
+document.addEventListener("keydown", (event) => {
+    if (!currentMusicTrack || (!musicSyncActive && !musicMiniVisible &&
+        musicModal?.classList.contains("hidden"))) return;
+    const target = event.target;
+    if (target instanceof HTMLElement && (
+        target.isContentEditable ||
+        ["INPUT", "TEXTAREA", "SELECT", "BUTTON"].includes(target.tagName)
+    )) return;
+    if (event.code === "Space") {
+        event.preventDefault();
+        toggleMusicPlayback();
+    } else if (event.ctrlKey && event.key === "ArrowLeft") {
+        event.preventDefault();
+        if (currentMusicIndex > 0) playMusicTrack(currentMusicIndex - 1);
+    } else if (event.ctrlKey && event.key === "ArrowRight") {
+        event.preventDefault();
+        playNextMusicTrack(false);
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+        event.preventDefault();
+        if (youtubePlayerReady && youtubePlayer) {
+            const delta = event.key === "ArrowLeft" ? -5 : 5;
+            const duration = youtubePlayer.getDuration() || 0;
+            const position = Math.max(0, Math.min(duration, youtubePlayer.getCurrentTime() + delta));
+            youtubePlayer.seekTo(position, true);
+            if (musicSyncActive) sendMusicState();
+        }
+    }
+});
+
+if (musicLinkForm) {
+    musicLinkForm.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const url = musicLinkInput.value.trim();
+        const name = musicLinkName.value.trim();
+        const parsed = parseYouTubeLink(url);
+        if (!parsed) {
+            alert("Đường dẫn YouTube không hợp lệ.");
+            return;
+        }
+        const trackName = name || parsed.defaultName;
+        const index = addMusicTrackToQueue({ ...parsed, name: trackName, sourceUrl: url }, { prepend: true });
+        if (index < 0) return;
+        musicLibraryView = "playlist";
+        renderMusicPlaylist();
+        musicLinkInput.value = "";
+        musicLinkName.value = "";
+        playMusicTrack(index);
+    });
+}
+
+if (musicSearchForm) {
+    musicSearchForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const query = musicSearchInput?.value.trim() || "";
+        if (query.length < 2) {
+            if (musicSearchStatus) {
+                musicSearchStatus.textContent = "Nhập ít nhất 2 ký tự để tìm kiếm.";
+                musicSearchStatus.classList.add("error");
+            }
+            return;
+        }
+
+        if (musicSearchSubmit) musicSearchSubmit.disabled = true;
+        if (musicSearchStatus) {
+            musicSearchStatus.textContent = "Đang tìm video trên YouTube...";
+            musicSearchStatus.classList.remove("error");
+        }
+        try {
+            const result = await apiFetch(`/youtube/search?query=${encodeURIComponent(query)}`);
+            renderMusicSearchResults(Array.isArray(result.items) ? result.items : []);
+            if (musicSearchStatus) {
+                musicSearchStatus.textContent = result.items?.length ?
+                    `Tìm thấy ${result.items.length} video. Chọn Phát hoặc thêm vào danh sách.` :
+                    "Không tìm thấy video phù hợp.";
+            }
+        } catch (error) {
+            if (musicSearchStatus) {
+                musicSearchStatus.replaceChildren();
+                musicSearchStatus.append(document.createTextNode(
+                    error.message || "Không thể tìm video YouTube.",
+                ));
+                musicSearchStatus.classList.add("error");
+                if (error.message?.includes("YOUTUBE_API_KEY")) {
+                    const fallbackLink = document.createElement("a");
+                    fallbackLink.href = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`;
+                    fallbackLink.target = "_blank";
+                    fallbackLink.rel = "noopener noreferrer";
+                    fallbackLink.textContent = " Mở kết quả trên YouTube";
+                    musicSearchStatus.append(fallbackLink);
+                }
+            }
+            if (musicSearchResults) musicSearchResults.replaceChildren();
+        } finally {
+            if (musicSearchSubmit) musicSearchSubmit.disabled = false;
+        }
+    });
+}
+
+if (musicPreviousButton) {
+    musicPreviousButton.addEventListener("click", () => {
+        if (currentMusicIndex > 0) playMusicTrack(currentMusicIndex - 1);
+    });
+}
+
+if (musicNextButton) {
+    musicNextButton.addEventListener("click", () => {
+    playNextMusicTrack(false);
+    });
+}
+
+if (musicStopButton) {
+    musicStopButton.addEventListener("click", () => {
+        if (musicSyncActive) {
+            stopSharedPlayback();
+            return;
+        }
+        currentMusicIndex = -1;
+        currentMusicTrack = null;
+        if (youtubePlayerReady && youtubePlayer) youtubePlayer.stopVideo();
+        if (musicYouTubeFrame) musicYouTubeFrame.classList.add("hidden");
+        if (musicEmbedEmpty) musicEmbedEmpty.classList.remove("hidden");
+        if (musicOpenSource) musicOpenSource.classList.add("hidden");
+        if (musicTrackName) musicTrackName.textContent = "Chưa chọn bài hát";
+        if (musicPlaybackStatus) musicPlaybackStatus.textContent = "Đã dừng phát nhạc.";
+        if (musicMiniStatus) musicMiniStatus.textContent = "Đã dừng phát nhạc.";
+        if (musicProgressRange) musicProgressRange.value = "0";
+        if (musicMiniProgress) musicMiniProgress.value = "0";
+        if (musicCurrentTime) musicCurrentTime.textContent = "0:00";
+        if (musicDuration) musicDuration.textContent = "0:00";
+        renderMusicPlaylist();
+        updateMusicTransportControls();
+        updateMusicShareControls();
+    });
+}
+
+const openMusicBtn = document.getElementById("music-open-btn");
+if (openMusicBtn) {
+    openMusicBtn.addEventListener("click", () => {
+        musicMiniVisible = false;
+        musicMiniPlayer?.classList.add("hidden");
+        if (musicModal) musicModal.classList.remove("hidden");
+        if (!musicSyncActive) placeMusicPlayerFrame();
+    });
+}
+
+const closeMusicBtn = document.getElementById("music-close-btn");
+if (closeMusicBtn) {
+    closeMusicBtn.addEventListener("click", () => {
+        if (musicSyncActive) {
+            musicModal?.classList.add("hidden");
+        } else if (currentMusicTrack) {
+            setMusicMiniVisible(true);
+        } else {
+            musicModal?.classList.add("hidden");
+        }
+    });
+}
+
+if (musicModal) {
+    musicModal.addEventListener("click", (e) => {
+        if (e.target !== musicModal) return;
+        if (musicSyncActive) {
+            musicModal.classList.add("hidden");
+        } else if (currentMusicTrack) {
+            setMusicMiniVisible(true);
+        } else {
+            musicModal.classList.add("hidden");
+        }
+    });
+}
+
+// ===== Gộp hai app: ticker giá vàng + bảng giá nhúng (Streamlit 8501) =====
+// Chat là "nhà" duy nhất: một địa chỉ, một lần đăng nhập. Chuyển qua lại
+// chat/dashboard chỉ ẩn/hiện view — không reload, không đóng WebSocket,
+// không mất trạng thái cuộc trò chuyện đang mở.
+const goldTicker = document.getElementById("gold-ticker");
+const goldTickerValue = document.getElementById("gold-ticker-value");
+const goldTickerSource = document.getElementById("gold-ticker-source");
+const railChatButton = document.getElementById("rail-chat-btn");
+const railGoldDashboardButton = document.getElementById("rail-gold-dashboard-btn");
+const goldDashboard = document.getElementById("gold-dashboard");
+const goldDashboardFrame = document.getElementById("gold-dashboard-frame");
+const goldDashboardLoading = document.getElementById("gold-dashboard-loading");
+const goldDashboardBackButton = document.getElementById("gold-dashboard-back-btn");
+const goldDashboardReloadButton = document.getElementById("gold-dashboard-reload-btn");
+const goldDashboardOpenLink = document.getElementById("gold-dashboard-open-link");
+let goldTickerTimer = null;
+let goldDashboardLoaded = false;
+
+function goldDashboardUrl(embed) {
+    // Suy từ hostname hiện tại để chạy cả localhost lẫn máy khác trong LAN.
+    const host = location.hostname || "localhost";
+    return `${location.protocol}//${host}:8501/${embed ? "?embed=true" : ""}`;
+}
+
+function renderGoldTicker(data) {
+    if (!goldTickerValue) return;
+    if (!data || !data.available || typeof data.price !== "number") {
+        goldTickerValue.textContent = "chưa có dữ liệu";
+        goldTickerValue.className = "gold-ticker-value is-unavailable";
+        if (goldTickerSource) goldTickerSource.textContent = "Yahoo · trễ ~10 phút";
+        return;
+    }
+    const pct = typeof data.change_pct === "number" ? data.change_pct : 0;
+    const arrow = pct > 0 ? "▲" : pct < 0 ? "▼" : "■";
+    const priceText = data.price.toLocaleString("en-US", {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+    });
+    const pctText = `${pct > 0 ? "+" : ""}${pct.toFixed(2)}%`;
+    goldTickerValue.textContent = `$${priceText}/oz ${arrow} ${pctText}`;
+    goldTickerValue.className = `gold-ticker-value${pct > 0 ? " is-up" : pct < 0 ? " is-down" : ""}`;
+    const quoteClock = typeof data.quote_time === "string" ? data.quote_time.slice(11, 16) : "";
+    if (goldTickerSource) {
+        goldTickerSource.textContent = `Yahoo · trễ ~10 phút${quoteClock ? ` · ${quoteClock}` : ""}`;
+    }
+    if (goldTicker) {
+        goldTicker.title = `Giá vàng GC=F · ${data.source || "Yahoo Chart API (trễ ~10 phút)"}`
+            + `${quoteClock ? ` · cập nhật ${quoteClock}` : ""} · Bấm để mở bảng giá vàng`;
+    }
+}
+
+async function refreshGoldTicker() {
+    if (!accessToken || chatScreen.classList.contains("hidden")) return;
+    try {
+        renderGoldTicker(await apiFetch("/gold/ticker"));
+    } catch {
+        // Lỗi mạng/401 (apiFetch đã tự đăng xuất nếu hết phiên): hiện mờ, không vỡ layout.
+        if (accessToken) renderGoldTicker(null);
+    }
+}
+
+function startGoldTicker() {
+    stopGoldTicker();
+    refreshGoldTicker();
+    goldTickerTimer = setInterval(refreshGoldTicker, 60000);
+}
+
+function stopGoldTicker() {
+    if (goldTickerTimer) clearInterval(goldTickerTimer);
+    goldTickerTimer = null;
+}
+
+function openGoldDashboard() {
+    if (!goldDashboard) return;
+    goldDashboard.classList.remove("hidden");
+    railGoldDashboardButton?.classList.add("active");
+    railChatButton?.classList.remove("active");
+    if (!goldDashboardLoaded && goldDashboardFrame) {
+        // Lazy: chỉ tải Streamlit khi người dùng mở bảng giá lần đầu.
+        goldDashboardLoading?.classList.remove("hidden");
+        goldDashboardFrame.src = goldDashboardUrl(true);
+        goldDashboardLoaded = true;
+    }
+}
+
+function closeGoldDashboard() {
+    goldDashboard?.classList.add("hidden");
+    railGoldDashboardButton?.classList.remove("active");
+    railChatButton?.classList.add("active");
+}
+
+if (goldDashboardOpenLink) goldDashboardOpenLink.href = goldDashboardUrl(false);
+goldTicker?.addEventListener("click", openGoldDashboard);
+railGoldDashboardButton?.addEventListener("click", openGoldDashboard);
+railChatButton?.addEventListener("click", closeGoldDashboard);
+goldDashboardBackButton?.addEventListener("click", closeGoldDashboard);
+goldDashboardReloadButton?.addEventListener("click", () => {
+    if (!goldDashboardFrame) return;
+    goldDashboardLoading?.classList.remove("hidden");
+    goldDashboardFrame.src = goldDashboardUrl(true);
+    goldDashboardLoaded = true;
+});
+goldDashboardFrame?.addEventListener("load", () => {
+    goldDashboardLoading?.classList.add("hidden");
+});
+
+// Kiểm tra phiên đăng nhập hiện tại khi khởi chạy ứng dụng
+if (accessToken) {
+    apiFetch("/profile/me").then(user => {
+        setAuthenticated(user.username, accessToken, user.is_admin);
+    }).catch(() => {
+        signOut(false);
+    });
+} else {
+    showLogin();
+}

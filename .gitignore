@@ -1,0 +1,23 @@
+# Secrets — không bao giờ commit
+.env
+.env.local
+**/.env
+**/.env.local
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+backend/venv/
+
+# Dữ liệu & mô hình chạy local
+gold/data/*.csv
+gold/data/*.json
+gold/models/
+chat/backend/uploads/
+
+# Hệ điều hành / IDE
+.DS_Store
+Thumbs.db
+.vscode/
