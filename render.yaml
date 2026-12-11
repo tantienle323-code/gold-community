@@ -1,0 +1,84 @@
+# Gold Community — Render Blueprint (phương án A miễn phí, xem DEPLOY.md)
+#
+# Cách dùng: Render Dashboard -> New -> Blueprint -> chọn repo này.
+# Render đọc file này và tạo 2 web service chạy Docker:
+#   - gold-community-chat : app Chat (nhà chính, bot tự động sống ở đây)
+#   - gold-community-gold : dashboard Streamlit giá vàng
+#
+# MongoDB KHÔNG nằm trên Render: dùng MongoDB Atlas gói free (M0),
+# lấy chuỗi kết nối điền vào MONGO_URI của service chat (sync: false
+# nghĩa là Render sẽ hỏi giá trị lúc tạo Blueprint, không lưu trong repo).
+#
+# LƯU Ý gói free của Render: service "ngủ" sau ~15 phút không có truy cập,
+# lần mở đầu tiên chờ khởi động lại khoảng 30-60 giây; lúc ngủ bot không
+# chạy (cảnh báo ngưỡng bị lỡ, bản tin sáng đăng bù khi service thức dậy).
+# Cách giảm: dùng dịch vụ ping miễn phí gọi /api/health mỗi 10 phút
+# (xem DEPLOY.md). Muốn bot sống thật 24/7 nên dùng VPS (phương án B).
+
+services:
+  - type: web
+    name: gold-community-chat
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./chat/Dockerfile
+    dockerContext: ./chat
+    healthCheckPath: /api/health
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      # Chuỗi kết nối MongoDB Atlas, dạng mongodb+srv://user:pass@cluster...
+      - key: MONGO_URI
+        sync: false
+      # Render tự sinh khóa phiên đăng nhập ngẫu nhiên.
+      - key: AUTH_SECRET
+        generateValue: true
+      # Tự tạo một chuỗi ngẫu nhiên và điền GIỐNG HỆT vào GOLD_BOT_SECRET
+      # của service gold bên dưới.
+      - key: BOT_SECRET
+        sync: false
+      # Điền sau lần deploy đầu, khi đã biết URL của service gold,
+      # vd https://gold-community-gold.onrender.com
+      # Để trống lần đầu cũng được (iframe sẽ trỏ hostname:8501, không đúng
+      # trên Render) — nhớ quay lại điền rồi deploy lại.
+      - key: GOLD_DASHBOARD_URL
+        sync: false
+      # Origin của chính app chat, vd https://gold-community-chat.onrender.com
+      - key: CORS_ORIGINS
+        sync: false
+      - key: ADMIN_USERNAME
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: GOLD_BOT_AUTOMATION_ENABLED
+        value: "true"
+      - key: GOLD_BOT_MORNING_BRIEF_TIME
+        value: "08:00"
+      # Tùy chọn: khóa YouTube Data API v3 (để trống nếu không dùng).
+      - key: YOUTUBE_API_KEY
+        sync: false
+
+  - type: web
+    name: gold-community-gold
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./gold/Dockerfile
+    dockerContext: ./gold
+    healthCheckPath: /_stcore/health
+    envVars:
+      # Địa chỉ service chat để bot đẩy tín hiệu (server-to-server),
+      # vd https://gold-community-chat.onrender.com
+      - key: CHAT_API_URL
+        sync: false
+      # Link "Về cộng đồng Chat" cho trình duyệt: cùng URL service chat.
+      - key: CHAT_PUBLIC_URL
+        sync: false
+      # Phải GIỐNG HỆT BOT_SECRET của service chat.
+      - key: GOLD_BOT_SECRET
+        sync: false
+      # Tùy chọn: cảnh báo Telegram từ dashboard.
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_CHAT_ID
+        sync: false

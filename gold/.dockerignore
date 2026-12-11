@@ -1,0 +1,14 @@
+.env
+.env.local
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+tests/
+# Dữ liệu/model chạy local: đưa vào máy chủ bằng volume (xem DEPLOY.md),
+# không đóng gói vào image để image nhẹ và tránh lẫn dữ liệu cũ.
+data/*.csv
+data/*.json
+data/*.sqlite3
+models/
+.streamlit/secrets.toml

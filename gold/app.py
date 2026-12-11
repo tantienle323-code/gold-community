@@ -1,3 +1,4 @@
+import html
 import os
 import pickle
 import pandas as pd
@@ -620,8 +621,13 @@ else:
 # Đường về nhà chung: app Chat là nơi chính, dashboard vàng chỉ là
 # một phần nhúng phía sau. Mở tab mới (target="_blank") để thoát
 # khỏi iframe khi đang xem trong app Chat, không mất phiên dashboard.
+# Địa chỉ public của app Chat cho trình duyệt người dùng: đặt env
+# CHAT_PUBLIC_URL khi triển khai (vd https://gold-community-chat.onrender.com
+# hoặc https://chat.tenmiencuaban.vn). Mặc định local như cũ.
+# Lưu ý: khác CHAT_API_URL (địa chỉ server-to-server để bot đẩy tín hiệu).
+CHAT_PUBLIC_URL = os.getenv("CHAT_PUBLIC_URL", "http://127.0.0.1:8000").strip().rstrip("/") or "http://127.0.0.1:8000"
 st.sidebar.html(
-    '<a class="chat-home-link" href="http://127.0.0.1:8000" '
+    f'<a class="chat-home-link" href="{html.escape(CHAT_PUBLIC_URL, quote=True)}" '
     'target="_blank" rel="noopener noreferrer">💬 Về cộng đồng Chat</a>'
 )
 

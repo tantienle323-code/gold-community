@@ -6073,8 +6073,25 @@ const goldDashboardOpenLink = document.getElementById("gold-dashboard-open-link"
 let goldTickerTimer = null;
 let goldDashboardLoaded = false;
 
+// Địa chỉ dashboard vàng: ưu tiên GOLD_DASHBOARD_URL do backend cấp qua
+// GET /api/config (khi triển khai lên máy chủ, dashboard ở domain riêng).
+// Chưa cấu hình (chạy local) thì suy từ hostname hiện tại + cổng 8501
+// như trước, chạy cả localhost lẫn máy khác trong LAN.
+let configuredGoldDashboardUrl = "";
+const goldDashboardConfigPromise = fetch(`${API_URL}/config`)
+    .then((response) => (response.ok ? response.json() : null))
+    .then((data) => {
+        if (data && typeof data.gold_dashboard_url === "string") {
+            configuredGoldDashboardUrl = data.gold_dashboard_url.trim().replace(/\/+$/, "");
+        }
+        if (goldDashboardOpenLink) goldDashboardOpenLink.href = goldDashboardUrl(false);
+    })
+    .catch(() => { /* Không lấy được cấu hình: giữ logic hostname:8501. */ });
+
 function goldDashboardUrl(embed) {
-    // Suy từ hostname hiện tại để chạy cả localhost lẫn máy khác trong LAN.
+    if (configuredGoldDashboardUrl) {
+        return `${configuredGoldDashboardUrl}/${embed ? "?embed=true" : ""}`;
+    }
     const host = location.hostname || "localhost";
     return `${location.protocol}//${host}:8501/${embed ? "?embed=true" : ""}`;
 }
@@ -6127,16 +6144,20 @@ function stopGoldTicker() {
     goldTickerTimer = null;
 }
 
-function openGoldDashboard() {
+async function openGoldDashboard() {
     if (!goldDashboard) return;
     goldDashboard.classList.remove("hidden");
     railGoldDashboardButton?.classList.add("active");
     railChatButton?.classList.remove("active");
     if (!goldDashboardLoaded && goldDashboardFrame) {
         // Lazy: chỉ tải Streamlit khi người dùng mở bảng giá lần đầu.
+        // Chờ cấu hình /api/config để dùng đúng domain khi đã triển khai.
         goldDashboardLoading?.classList.remove("hidden");
-        goldDashboardFrame.src = goldDashboardUrl(true);
-        goldDashboardLoaded = true;
+        await goldDashboardConfigPromise;
+        if (!goldDashboardLoaded) {
+            goldDashboardFrame.src = goldDashboardUrl(true);
+            goldDashboardLoaded = true;
+        }
     }
 }
 
@@ -6151,9 +6172,10 @@ goldTicker?.addEventListener("click", openGoldDashboard);
 railGoldDashboardButton?.addEventListener("click", openGoldDashboard);
 railChatButton?.addEventListener("click", closeGoldDashboard);
 goldDashboardBackButton?.addEventListener("click", closeGoldDashboard);
-goldDashboardReloadButton?.addEventListener("click", () => {
+goldDashboardReloadButton?.addEventListener("click", async () => {
     if (!goldDashboardFrame) return;
     goldDashboardLoading?.classList.remove("hidden");
+    await goldDashboardConfigPromise;
     goldDashboardFrame.src = goldDashboardUrl(true);
     goldDashboardLoaded = true;
 });

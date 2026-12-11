@@ -2566,5 +2566,25 @@ class GoldBotAutomationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._bot_messages(), [])
 
 
+class PublicConfigTests(unittest.IsolatedAsyncioTestCase):
+    """GET /api/config: cấp GOLD_DASHBOARD_URL cho frontend, không lộ secret."""
+
+    async def test_config_empty_when_env_unset(self):
+        with patch.dict("os.environ", {}, clear=False):
+            import os
+            os.environ.pop("GOLD_DASHBOARD_URL", None)
+            self.assertEqual(await main.public_config(), {"gold_dashboard_url": ""})
+
+    async def test_config_returns_dashboard_url_from_env(self):
+        with patch.dict(
+            "os.environ",
+            {"GOLD_DASHBOARD_URL": " https://gold.example.com "},
+        ):
+            self.assertEqual(
+                await main.public_config(),
+                {"gold_dashboard_url": "https://gold.example.com"},
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

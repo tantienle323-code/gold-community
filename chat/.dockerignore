@@ -1,0 +1,11 @@
+.env
+.env.local
+backend/.env
+backend/.env.local
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+backend/venv/
+backend/tests/
+backend/uploads/

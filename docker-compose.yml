@@ -1,0 +1,80 @@
+# Gold Community — chạy cả sản phẩm bằng một lệnh (phương án VPS, xem DEPLOY.md)
+#
+# Cách dùng:
+#   1. cp .env.example .env   rồi sửa các giá trị trong .env (đặc biệt AUTH_SECRET, BOT_SECRET)
+#   2. docker compose up -d --build
+#   3. Mở http://<IP-máy-chủ>:8000  (nên đặt reverse proxy HTTPS phía trước, xem DEPLOY.md)
+#
+# Ba dịch vụ: mongo (chỉ nội bộ, không mở ra Internet) + chat (8000) + gold (8501).
+# Dữ liệu bền vững nằm trong volume: mongo-data, chat-uploads, gold-data, gold-models.
+
+services:
+  mongo:
+    image: mongo:8
+    container_name: gold-community-mongo
+    restart: unless-stopped
+    volumes:
+      - mongo-data:/data/db
+    # Không khai báo ports: Mongo chỉ truy cập được từ mạng nội bộ của compose.
+
+  chat:
+    build:
+      context: ./chat
+      dockerfile: Dockerfile
+    container_name: gold-community-chat
+    restart: unless-stopped
+    depends_on:
+      - mongo
+    environment:
+      # Mặc định dùng Mongo nội bộ; đặt MONGO_URI trong .env nếu dùng Atlas ngoài.
+      MONGO_URI: "${MONGO_URI:-mongodb://mongo:27017}"
+      AUTH_SECRET: "${AUTH_SECRET:?Hãy đặt AUTH_SECRET trong file .env (xem .env.example)}"
+      BOT_SECRET: "${BOT_SECRET:-}"
+      ADMIN_USERNAME: "${ADMIN_USERNAME:-}"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:-}"
+      ENVIRONMENT: "${ENVIRONMENT:-production}"
+      # Origin được phép gọi API; khi có tên miền HTTPS hãy đặt đúng tên miền đó.
+      CORS_ORIGINS: "${CORS_ORIGINS:-http://localhost:8000,http://127.0.0.1:8000}"
+      YOUTUBE_API_KEY: "${YOUTUBE_API_KEY:-}"
+      # Địa chỉ public của dashboard vàng cho trình duyệt người dùng.
+      # Để trống: frontend tự suy hostname:8501 (đủ dùng khi mở bằng IP:8000).
+      # Có tên miền riêng cho dashboard thì đặt vd https://vang.tenmiencuaban.vn
+      GOLD_DASHBOARD_URL: "${GOLD_DASHBOARD_URL:-}"
+      # Bot tự động trong phòng Tín hiệu giá vàng (cảnh báo ngưỡng, bản tin sáng 8h).
+      GOLD_BOT_AUTOMATION_ENABLED: "${GOLD_BOT_AUTOMATION_ENABLED:-true}"
+      GOLD_BOT_MORNING_BRIEF_TIME: "${GOLD_BOT_MORNING_BRIEF_TIME:-08:00}"
+    ports:
+      - "${CHAT_PORT:-8000}:8000"
+    volumes:
+      - chat-uploads:/app/backend/uploads
+
+  gold:
+    build:
+      context: ./gold
+      dockerfile: Dockerfile
+    container_name: gold-community-gold
+    restart: unless-stopped
+    depends_on:
+      - chat
+    environment:
+      # Server-to-server: bot đẩy tín hiệu vào chat qua mạng nội bộ compose.
+      CHAT_API_URL: "http://chat:8000"
+      # Phải trùng BOT_SECRET phía chat — lấy cùng một biến để không lệch nhau.
+      GOLD_BOT_SECRET: "${BOT_SECRET:-}"
+      # Link "Về cộng đồng Chat" trong sidebar, cho trình duyệt người dùng.
+      CHAT_PUBLIC_URL: "${CHAT_PUBLIC_URL:-http://127.0.0.1:8000}"
+      TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:-}"
+      TELEGRAM_CHAT_ID: "${TELEGRAM_CHAT_ID:-}"
+    ports:
+      - "${GOLD_PORT:-8501}:8501"
+    volumes:
+      # Dữ liệu lịch sử + mô hình đã huấn luyện (không có trong repo, xem DEPLOY.md).
+      # Lần đầu gắn volume, Docker tự sao chép nội dung sẵn có trong image vào volume.
+      - gold-data:/app/data
+      - gold-models:/app/models
+
+volumes:
+  mongo-data:
+  chat-uploads:
+  gold-data:
+  gold-models:

@@ -59,6 +59,14 @@ Mở `http://127.0.0.1:8000`, đăng ký/đăng nhập, vào phòng
 Trong dashboard vàng, bật công tắc "Đẩy tín hiệu sang app Chat" ở sidebar
 để cảnh báo ngưỡng giá và dự báo tự đăng vào phòng chat.
 
+## Triển khai lên máy chủ (24/7)
+
+Đưa sản phẩm lên Internet để Bot Giá Vàng tự sống không phụ thuộc máy cá
+nhân: xem **[DEPLOY.md](DEPLOY.md)** — phương án A miễn phí
+(Render + MongoDB Atlas, có hạn chế ngủ đông của gói free) và phương án B
+VPS bằng Docker Compose (`docker-compose.yml` + `.env.example` ở gốc repo,
+`render.yaml` cho Render Blueprint).
+
 ## Cấu trúc thư mục
 
 ```text
@@ -71,6 +79,9 @@ gold/
   src/         live_price, sjc_live, chat_push, price_alerts, train, ...
   tests/       Kiểm thử
   .streamlit/  Theme navy/vàng
+  Dockerfile
+docker-compose.yml, .env.example, render.yaml, DEPLOY.md
+               Gói triển khai máy chủ (xem DEPLOY.md)
 ```
 
 ## Nguồn gốc

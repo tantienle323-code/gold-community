@@ -27,6 +27,11 @@ services:
       ENVIRONMENT: "${ENVIRONMENT:-production}"
       CORS_ORIGINS: "${CORS_ORIGINS:-http://localhost:8000,http://127.0.0.1:8000}"
       YOUTUBE_API_KEY: "${YOUTUBE_API_KEY:-}"
+      # Secret bot giá vàng + địa chỉ dashboard (xem ../DEPLOY.md, ../.env.example)
+      BOT_SECRET: "${BOT_SECRET:-}"
+      GOLD_DASHBOARD_URL: "${GOLD_DASHBOARD_URL:-}"
+      GOLD_BOT_AUTOMATION_ENABLED: "${GOLD_BOT_AUTOMATION_ENABLED:-true}"
+      GOLD_BOT_MORNING_BRIEF_TIME: "${GOLD_BOT_MORNING_BRIEF_TIME:-08:00}"
     ports:
       - "8000:8000"
 

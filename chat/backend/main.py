@@ -1041,6 +1041,17 @@ async def is_room_member(room: str, username: str) -> bool:
     return any(private_room_id(username, user["username"]) == room for user in users)
 
 
+@app.get("/api/config")
+async def public_config():
+    """Cấu hình công khai cho frontend (không chứa secret).
+
+    GOLD_DASHBOARD_URL: địa chỉ public của dashboard giá vàng khi triển
+    khai lên máy chủ (vd https://gold-community-gold.onrender.com).
+    Để trống khi chạy local — frontend tự suy hostname:8501 như cũ.
+    """
+    return {"gold_dashboard_url": os.getenv("GOLD_DASHBOARD_URL", "").strip()}
+
+
 @app.get("/api/health")
 async def health():
     try:

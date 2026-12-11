@@ -21,3 +21,5 @@ chat/backend/uploads/
 .DS_Store
 Thumbs.db
 .vscode/
+
+.pytest_cache/
