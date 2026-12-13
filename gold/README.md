@@ -1,4 +1,4 @@
-# Hệ thống phân tích & dự báo giá vàng AI
+# KaratChat — Hệ thống phân tích & dự báo giá vàng AI
 
 Mô tả ngắn gọn:
 - Thu thập dữ liệu giá vàng và các chỉ số vĩ mô quan trọng như USD Index, lãi suất 10Y, dầu thô và S&P 500.

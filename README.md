@@ -1,15 +1,15 @@
-# Gold Community — Cộng đồng nhà đầu tư vàng
+# KaratChat — Cộng đồng nhà đầu tư vàng
 
 Một sản phẩm duy nhất hợp nhất hai ứng dụng:
 
-- **Chat Realtime** (`chat/`) — cộng đồng thảo luận: chat riêng/nhóm, phòng
+- **KaratChat — app Chat** (`chat/`) — cộng đồng thảo luận: chat riêng/nhóm, phòng
   **Tín hiệu giá vàng**, bình chọn, @mention, chuyển tiếp tin, gọi video,
   thanh giá vàng trực tiếp và bảng giá vàng nhúng ngay trong app.
 - **Phân tích & dự báo giá vàng AI** (`gold/`) — dashboard Streamlit: giá
   GC=F/SJC trực tiếp, mô hình học máy dự báo hướng phiên tới, backtest,
   cảnh báo ngưỡng giá, vị thế giá và premium SJC.
 
-Người dùng chỉ mở **một địa chỉ, đăng nhập một lần**: app Chat là nhà chính,
+Người dùng chỉ mở **một địa chỉ, đăng nhập một lần**: KaratChat là nhà chính,
 dashboard giá vàng nằm bên trong, và **Bot Giá Vàng** tự đăng giá/dự báo/cảnh
 báo vào phòng Tín hiệu giá vàng để cả cộng đồng cùng thảo luận.
 
@@ -56,7 +56,7 @@ python -m streamlit run app.py --server.port 8501
 
 Mở `http://127.0.0.1:8000`, đăng ký/đăng nhập, vào phòng
 **Tín hiệu giá vàng** hoặc bấm nút **Bảng giá vàng** ở cột trái.
-Trong dashboard vàng, bật công tắc "Đẩy tín hiệu sang app Chat" ở sidebar
+Trong dashboard vàng, bật công tắc "Đẩy tín hiệu sang KaratChat" ở sidebar
 để cảnh báo ngưỡng giá và dự báo tự đăng vào phòng chat.
 
 ## Triển khai lên máy chủ (24/7)

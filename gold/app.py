@@ -59,7 +59,7 @@ from src.news_sentiment import (
 )
 
 st.set_page_config(
-    page_title="Gold Market Desk | AI Analytics",
+    page_title="KaratChat — Phân tích giá vàng AI",
     page_icon="◈",
     layout="wide"
 )
@@ -411,7 +411,7 @@ div[data-testid="stPlotlyChart"] {
     font-size: .7rem; font-weight: 700; margin: 1.4rem 0 .35rem;
 }
 
-/* ===== Nút về cộng đồng Chat (sidebar) =====
+/* ===== Nút về KaratChat (sidebar) =====
    Font chỉ scope vào chính phần tử link này, không dùng
    selector phổ quát để tránh phá font icon Material. */
 .chat-home-link {
@@ -465,9 +465,9 @@ st.html(f"""
   <div class="market-brand">
     <div class="market-logo">Au</div>
     <div>
-      <div class="market-kicker">Gold market intelligence</div>
-      <div class="market-title">Gold Market Desk</div>
-      <div class="market-subtitle">XAU · AI signal · risk monitoring</div>
+      <div class="market-kicker">KaratChat · Gold market intelligence</div>
+      <div class="market-title">KaratChat</div>
+      <div class="market-subtitle">Phân tích giá vàng AI · XAU · tín hiệu · theo dõi rủi ro</div>
     </div>
   </div>
   <div class="market-meta">
@@ -594,15 +594,15 @@ alert_telegram_enabled = st.sidebar.checkbox(
     ),
 )
 
-st.sidebar.subheader("Đẩy tín hiệu sang app Chat (MVP tích hợp)")
+st.sidebar.subheader("Đẩy tín hiệu sang KaratChat")
 chat_push_enabled = st.sidebar.checkbox(
-    "Đẩy tín hiệu sang app Chat",
+    "Đẩy tín hiệu sang KaratChat",
     value=False,
     key='chat_push_enabled',
     help=(
         "Mặc định tắt. Chỉ khi bạn bật ô này, cảnh báo giá vượt "
-        "ngưỡng mới được đẩy sang phòng 'gold-signals' của app "
-        "Chat Realtime (tin của Bot Giá Vàng) — cùng cơ chế "
+        "ngưỡng mới được đẩy sang phòng 'gold-signals' của "
+        "KaratChat (tin của Bot Giá Vàng) — cùng cơ chế "
         "chống spam 1 lần mỗi ngưỡng mỗi ngày như Telegram. "
         "Nút đẩy tín hiệu dự báo thủ công nằm ở Tab 1, cạnh "
         "nút gửi Telegram."
@@ -611,24 +611,24 @@ chat_push_enabled = st.sidebar.checkbox(
 if not is_chat_push_configured():
     st.sidebar.caption(
         "Chưa đặt GOLD_BOT_SECRET: hãy đặt biến môi trường "
-        "GOLD_BOT_SECRET trùng với BOT_SECRET phía app Chat "
-        "(và CHAT_API_URL nếu app Chat không chạy ở "
+        "GOLD_BOT_SECRET trùng với BOT_SECRET phía KaratChat "
+        "(và CHAT_API_URL nếu KaratChat không chạy ở "
         "http://127.0.0.1:8000) thì mới đẩy được sang Chat."
     )
 else:
-    st.sidebar.caption(f"App Chat đích: {get_chat_api_url()} · phòng gold-signals.")
+    st.sidebar.caption(f"KaratChat đích: {get_chat_api_url()} · phòng gold-signals.")
 
-# Đường về nhà chung: app Chat là nơi chính, dashboard vàng chỉ là
+# Đường về nhà chung: KaratChat là nơi chính, dashboard vàng chỉ là
 # một phần nhúng phía sau. Mở tab mới (target="_blank") để thoát
-# khỏi iframe khi đang xem trong app Chat, không mất phiên dashboard.
-# Địa chỉ public của app Chat cho trình duyệt người dùng: đặt env
+# khỏi iframe khi đang xem trong KaratChat, không mất phiên dashboard.
+# Địa chỉ public của KaratChat cho trình duyệt người dùng: đặt env
 # CHAT_PUBLIC_URL khi triển khai (vd https://gold-community-chat.onrender.com
 # hoặc https://chat.tenmiencuaban.vn). Mặc định local như cũ.
 # Lưu ý: khác CHAT_API_URL (địa chỉ server-to-server để bot đẩy tín hiệu).
 CHAT_PUBLIC_URL = os.getenv("CHAT_PUBLIC_URL", "http://127.0.0.1:8000").strip().rstrip("/") or "http://127.0.0.1:8000"
 st.sidebar.html(
     f'<a class="chat-home-link" href="{html.escape(CHAT_PUBLIC_URL, quote=True)}" '
-    'target="_blank" rel="noopener noreferrer">💬 Về cộng đồng Chat</a>'
+    'target="_blank" rel="noopener noreferrer">💬 Về KaratChat</a>'
 )
 
 
@@ -670,7 +670,7 @@ def _maybe_send_price_alerts(alerts):
 
 
 def _maybe_push_price_alerts(alerts):
-    """Đẩy cảnh báo giá sang app Chat — chỉ khi user đã bật opt-in.
+    """Đẩy cảnh báo giá sang KaratChat — chỉ khi user đã bật opt-in.
 
     Cùng cơ chế chống spam với Telegram nhưng dùng bộ khóa
     riêng trong session (price_alert_chat_sent_keys): mỗi
@@ -690,11 +690,11 @@ def _maybe_push_price_alerts(alerts):
     if push_price_alerts(pending):
         for alert in pending:
             sent_keys.add(alert_send_key(alert, today))
-        st.success("Đã đẩy cảnh báo giá sang app Chat (phòng gold-signals).")
+        st.success("Đã đẩy cảnh báo giá sang KaratChat (phòng gold-signals).")
     else:
         st.warning(
-            "Không đẩy được cảnh báo giá sang app Chat: kiểm tra "
-            "app Chat đang chạy và GOLD_BOT_SECRET khớp BOT_SECRET."
+            "Không đẩy được cảnh báo giá sang KaratChat: kiểm tra "
+            "KaratChat đang chạy và GOLD_BOT_SECRET khớp BOT_SECRET."
         )
 
 
@@ -1073,12 +1073,12 @@ with tab1:
                 st.success("Đã gửi tín hiệu Telegram.")
         if not chat_push_enabled:
             st.caption(
-                "Đẩy sang app Chat: bật ô 'Đẩy tín hiệu sang app Chat' "
+                "Đẩy sang KaratChat: bật ô 'Đẩy tín hiệu sang KaratChat' "
                 "ở thanh bên để dùng nút dưới đây."
             )
         elif not is_chat_push_configured():
             st.caption(
-                "Đẩy sang app Chat: chưa đặt GOLD_BOT_SECRET "
+                "Đẩy sang KaratChat: chưa đặt GOLD_BOT_SECRET "
                 "(xem hướng dẫn ở thanh bên) nên nút dưới đây chưa đẩy được."
             )
         if st.button(
@@ -1100,10 +1100,10 @@ with tab1:
                 forecast_signal["title"],
                 forecast_signal["body"],
             ):
-                st.success("Đã đẩy tín hiệu dự báo sang app Chat (phòng gold-signals).")
+                st.success("Đã đẩy tín hiệu dự báo sang KaratChat (phòng gold-signals).")
             else:
                 st.error(
-                    "Không đẩy được sang app Chat: kiểm tra app Chat "
+                    "Không đẩy được sang KaratChat: kiểm tra KaratChat "
                     "đang chạy, CHAT_API_URL đúng và GOLD_BOT_SECRET "
                     "khớp BOT_SECRET phía Chat."
                 )
