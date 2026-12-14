@@ -144,7 +144,7 @@ def style_chart(fig):
         margin=dict(l=18, r=18, t=36, b=18),
         hoverlabel=dict(
             bgcolor="#FFFFFF" if light else "#0D1B2E",
-            bordercolor="rgba(184,134,11,0.55)" if light else "rgba(242,193,78,0.55)",
+            bordercolor="rgba(255,107,94,0.55)" if light else "rgba(242,193,78,0.55)",
             font_color="#14233C" if light else "#F4F8FC",
             font_family="Be Vietnam Pro, sans-serif",
         ),
@@ -202,7 +202,7 @@ st.html("""
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&display=swap');
 
-/* ===== Hệ thiết kế 11/12/2026: navy sâu + điểm nhấn vàng, thẻ kính mờ.
+/* ===== Hệ thiết kế Sky San Hô 14/12/2026: xanh da trời #0EA5E9 chính, san hô #FF6B5E điểm nhấn.
    Font CHỈ scope vào phần tử chữ — tuyệt đối không dùng selector
    phổ quát (dấu sao) vì sẽ phá font icon Material của Streamlit. */
 h1, h2, h3, h4, h5, h6, p, label, li, td, th, input, textarea, select, button,
@@ -216,9 +216,9 @@ h1, h2, h3, h4, h5, h6, p, label, li, td, th, input, textarea, select, button,
 
 .stApp {
     background:
-        radial-gradient(1100px 520px at 85% -10%, rgba(242, 193, 78, 0.10), transparent 60%),
+        radial-gradient(1100px 520px at 85% -10%, rgba(255, 107, 94, 0.10), transparent 60%),
         radial-gradient(900px 600px at -10% 0%, rgba(38, 92, 158, 0.22), transparent 55%),
-        linear-gradient(180deg, #081426 0%, #060D18 45%, #050B14 100%);
+        linear-gradient(180deg, #0B1B2B 0%, #081726 45%, #071423 100%);
     color: #EDF3FA;
 }
 [data-testid="stHeader"] {
@@ -262,9 +262,9 @@ hr { border-color: rgba(148, 184, 220, 0.14) !important; }
     transition: border-color 180ms ease, transform 180ms ease, box-shadow 180ms ease;
 }
 [data-testid="stMetric"]:hover {
-    border-color: rgba(242, 193, 78, 0.45);
+    border-color: rgba(255, 107, 94, 0.45);
     transform: translateY(-2px);
-    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(242, 193, 78, 0.08);
+    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(255, 107, 94, 0.08);
 }
 [data-testid="stMetricLabel"] {
     color: #9FB3C8;
@@ -306,8 +306,8 @@ hr { border-color: rgba(148, 184, 220, 0.14) !important; }
 }
 [data-testid="stTabs"] [data-testid="stTab"][aria-selected="true"] {
     color: #1A1405 !important;
-    background: linear-gradient(135deg, #FFD97A, #F2C14E 55%, #D9A62E) !important;
-    box-shadow: 0 8px 22px rgba(242, 193, 78, 0.28);
+    background: linear-gradient(135deg, #7DD3FC, #0EA5E9 55%, #0284C7) !important;
+    box-shadow: 0 8px 22px rgba(255, 107, 94, 0.28);
 }
 [data-testid="stTabs"] [data-testid="stTab"][aria-selected="true"] p {
     color: #1A1405 !important;
@@ -329,8 +329,8 @@ hr { border-color: rgba(148, 184, 220, 0.14) !important; }
 .stButton > button:hover:not(:disabled),
 [data-testid="stDownloadButton"] > button:hover,
 [data-testid="stFileUploader"] button:hover {
-    border-color: rgba(242, 193, 78, 0.7);
-    color: #FFE9B0;
+    border-color: rgba(255, 107, 94, 0.7);
+    color: #BAE6FD;
     transform: translateY(-1px);
     box-shadow: 0 10px 26px rgba(0, 0, 0, 0.36);
 }
@@ -348,13 +348,13 @@ hr { border-color: rgba(148, 184, 220, 0.14) !important; }
 [data-testid="stSelectbox"] > div > div:focus-within,
 [data-testid="stNumberInput"] > div > div:focus-within,
 [data-testid="stTextInput"] > div > div:focus-within {
-    border-color: rgba(242, 193, 78, 0.75);
-    box-shadow: 0 0 0 3px rgba(242, 193, 78, 0.14);
+    border-color: rgba(255, 107, 94, 0.75);
+    box-shadow: 0 0 0 3px rgba(255, 107, 94, 0.14);
 }
 [data-testid="stSlider"] [role="slider"] {
-    background: #F2C14E;
-    border: 2px solid #FFE9B0;
-    box-shadow: 0 4px 14px rgba(242, 193, 78, 0.45);
+    background: #0EA5E9;
+    border: 2px solid #BAE6FD;
+    box-shadow: 0 4px 14px rgba(255, 107, 94, 0.45);
 }
 [data-testid="stCheckbox"] label,
 [data-testid="stRadio"] label { font-weight: 500; }
@@ -387,7 +387,7 @@ div[data-testid="stPlotlyChart"] {
     -webkit-backdrop-filter: blur(10px);
 }
 [data-testid="stFileUploader"] section {
-    border: 1px dashed rgba(242, 193, 78, 0.4);
+    border: 1px dashed rgba(255, 107, 94, 0.4);
     border-radius: 16px;
     background: rgba(10, 22, 40, 0.5);
 }
@@ -400,7 +400,7 @@ div[data-testid="stPlotlyChart"] {
     border-radius: 8px;
     border: 2px solid rgba(8, 18, 33, 0.6);
 }
-::-webkit-scrollbar-thumb:hover { background: rgba(242, 193, 78, 0.55); }
+::-webkit-scrollbar-thumb:hover { background: rgba(255, 107, 94, 0.55); }
 
 /* ===== Hero đầu trang ===== */
 .market-header {
@@ -408,7 +408,7 @@ div[data-testid="stPlotlyChart"] {
     display: flex; justify-content: space-between; align-items: center; gap: 1.2rem;
     padding: 1.7rem 1.8rem; margin: .4rem 0 1.6rem;
     background:
-        radial-gradient(560px 220px at 92% 0%, rgba(242, 193, 78, 0.16), transparent 62%),
+        radial-gradient(560px 220px at 92% 0%, rgba(255, 107, 94, 0.16), transparent 62%),
         linear-gradient(115deg, rgba(20, 40, 68, 0.88) 0%, rgba(10, 22, 40, 0.88) 62%, rgba(24, 34, 30, 0.88) 100%);
     border: 1px solid rgba(148, 184, 220, 0.24);
     border-radius: 22px;
@@ -421,7 +421,7 @@ div[data-testid="stPlotlyChart"] {
     position: absolute;
     inset: 0 auto 0 0;
     width: 4px;
-    background: linear-gradient(180deg, #FFD97A, #F2C14E 55%, #B58A2C);
+    background: linear-gradient(180deg, #7DD3FC, #0EA5E9 55%, #D93F30);
     content: "";
 }
 .market-brand { display: flex; align-items: center; gap: 1.1rem; min-width: 0; flex: 1 1 auto; }
@@ -429,14 +429,14 @@ div[data-testid="stPlotlyChart"] {
 .market-logo {
     display: grid; place-items: center; width: 54px; height: 54px;
     flex: 0 0 54px;
-    border: 1px solid rgba(242, 193, 78, 0.5);
+    border: 1px solid rgba(255, 107, 94, 0.5);
     border-radius: 16px;
-    background: linear-gradient(145deg, rgba(242, 193, 78, 0.28), rgba(242, 193, 78, 0.08));
-    color: #FFD97A; font-weight: 800; font-size: 1.15rem;
-    box-shadow: 0 10px 26px rgba(242, 193, 78, 0.20);
+    background: linear-gradient(145deg, rgba(255, 107, 94, 0.28), rgba(255, 107, 94, 0.08));
+    color: #7DD3FC; font-weight: 800; font-size: 1.15rem;
+    box-shadow: 0 10px 26px rgba(255, 107, 94, 0.20);
 }
 .market-kicker {
-    color: #F2C14E; text-transform: uppercase; letter-spacing: .16em;
+    color: #0EA5E9; text-transform: uppercase; letter-spacing: .16em;
     font-size: .7rem; font-weight: 700; line-height: 1.6;
     white-space: nowrap;
 }
@@ -448,9 +448,9 @@ div[data-testid="stPlotlyChart"] {
 .market-meta { color: #B9CCDE; text-align: right; font-size: .78rem; line-height: 1.85; flex: 0 1 auto; }
 .market-meta strong { color: #FFFFFF; }
 .market-live { color: #3ED598; font-weight: 700; letter-spacing: .06em; }
-.market-stale { color: #F2C14E; font-weight: 700; letter-spacing: .06em; }
+.market-stale { color: #0EA5E9; font-weight: 700; letter-spacing: .06em; }
 .section-kicker {
-    color: #F2C14E; text-transform: uppercase; letter-spacing: .16em;
+    color: #0EA5E9; text-transform: uppercase; letter-spacing: .16em;
     font-size: .7rem; font-weight: 700; margin: 1.4rem 0 .35rem;
 }
 
@@ -461,10 +461,10 @@ div[data-testid="stPlotlyChart"] {
     display: block;
     margin-top: 0.55rem;
     padding: 0.58rem 1rem;
-    border: 1px solid rgba(242, 193, 78, 0.75);
+    border: 1px solid rgba(255, 107, 94, 0.75);
     border-radius: 12px;
-    background: linear-gradient(135deg, #FFD97A, #F2C14E 55%, #D9A62E);
-    box-shadow: 0 8px 22px rgba(242, 193, 78, 0.22);
+    background: linear-gradient(135deg, #7DD3FC, #0EA5E9 55%, #0284C7);
+    box-shadow: 0 8px 22px rgba(255, 107, 94, 0.22);
     color: #1A1405 !important;
     font-family: 'Be Vietnam Pro', 'Segoe UI', system-ui, sans-serif;
     font-weight: 700;
@@ -478,7 +478,7 @@ div[data-testid="stPlotlyChart"] {
     text-decoration: none !important;
     transform: translateY(-1px);
     filter: brightness(1.05);
-    box-shadow: 0 12px 28px rgba(242, 193, 78, 0.32);
+    box-shadow: 0 12px 28px rgba(255, 107, 94, 0.32);
 }
 
 @media (max-width: 760px) {
@@ -496,9 +496,9 @@ if THEME == "light":
 <style>
 .stApp {
     background:
-        radial-gradient(1100px 520px at 85% -10%, rgba(242, 193, 78, 0.16), transparent 60%),
+        radial-gradient(1100px 520px at 85% -10%, rgba(255, 107, 94, 0.16), transparent 60%),
         radial-gradient(900px 600px at -10% 0%, rgba(62, 110, 205, 0.12), transparent 55%),
-        linear-gradient(180deg, #F4F7FC 0%, #E9EEF6 55%, #E2EAF4 100%);
+        linear-gradient(180deg, #F2F8FC 0%, #E8F3FA 55%, #E0F2FE 100%);
     color: #14233C;
 }
 [data-testid="stHeader"] { background: rgba(244, 247, 252, 0.8); }
@@ -529,11 +529,11 @@ hr { border-color: rgba(30, 52, 84, 0.14) !important; }
 }
 .market-header, .hero-card, .signal-card {
     background: linear-gradient(150deg, rgba(255,255,255,0.95), rgba(238,243,250,0.92)) !important;
-    border-color: rgba(184, 134, 11, 0.35) !important;
+    border-color: rgba(255, 107, 94, 0.35) !important;
     color: #14233C;
 }
 .market-title, .hero-title { color: #14233C !important; }
-.section-kicker { color: #A87400; }
+.section-kicker { color: #D93F30; }
 [data-testid="stDataFrame"], [data-testid="stTable"] { color: #14233C; }
 input, textarea, select { color: #14233C; }
 </style>
@@ -1294,7 +1294,7 @@ with tab1:
             decreasing_line_color='#F07178',
         ))
     else:
-        fig.add_trace(go.Scatter(x=df_view['Date'], y=df_view['Close'], mode='lines', name='Giá đóng cửa', line=dict(color='#F2C14E', width=2.4)))
+        fig.add_trace(go.Scatter(x=df_view['Date'], y=df_view['Close'], mode='lines', name='Giá đóng cửa', line=dict(color='#0EA5E9', width=2.4)))
 
     if show_sma:
         for col_name, color in [('SMA_7', '#3B82F6'), ('SMA_14', '#8B5CF6'), ('SMA_50', '#EF4444'), ('SMA_200', '#10B981')]:
@@ -1658,8 +1658,8 @@ with tab4:
                     y=premium_history["premium_pct"],
                     mode="lines+markers",
                     name="Chênh lệch tương đối (%)",
-                    line=dict(color="#F2C14E", width=2.4),
-                    marker=dict(size=5, color="#FFD97A"),
+                    line=dict(color="#0EA5E9", width=2.4),
+                    marker=dict(size=5, color="#7DD3FC"),
                     hovertemplate=(
                         "%{x|%d/%m/%Y}<br>Chênh lệch: %{y:+.2f}%"
                         "<extra></extra>"
@@ -2062,7 +2062,7 @@ with tab3:
                 ),
                 color_discrete_map={
                     'Lũy kế từ đầu': '#7FB2E5',
-                    'Lăn 20 dự báo gần nhất': '#F2C14E',
+                    'Lăn 20 dự báo gần nhất': '#0EA5E9',
                 },
             )
             accuracy_chart.add_hline(
