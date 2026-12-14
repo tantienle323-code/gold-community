@@ -79,6 +79,20 @@ _lang_choice = st.sidebar.radio(
 st.session_state["ui_lang"] = "en" if _lang_choice == "English" else "vi"
 LANG = st.session_state["ui_lang"]
 
+# --- Chế độ sáng/tối cho dashboard (mặc định tối như thiết kế gốc).
+if "ui_theme" not in st.session_state:
+    _qt = st.query_params.get("theme", "dark")
+    st.session_state["ui_theme"] = "light" if str(_qt).lower() == "light" else "dark"
+_theme_choice = st.sidebar.radio(
+    "Giao diện / Theme",
+    ["Tối / Dark", "Sáng / Light"],
+    index=1 if st.session_state["ui_theme"] == "light" else 0,
+    horizontal=True,
+    key="ui_theme_choice",
+)
+st.session_state["ui_theme"] = "light" if _theme_choice.startswith("Sáng") else "dark"
+THEME = st.session_state["ui_theme"]
+
 
 def tr(vi, en):
     """Chuỗi giao diện theo ngôn ngữ đang chọn (mặc định tiếng Việt)."""
@@ -121,16 +135,24 @@ def refresh_market_data():
 
 
 def style_chart(fig):
+    light = THEME == "light"
     fig.update_layout(
-        template="plotly_dark",
+        template="plotly_white" if light else "plotly_dark",
         paper_bgcolor="rgba(0, 0, 0, 0)",
         plot_bgcolor="rgba(0, 0, 0, 0)",
-        font=dict(family="Be Vietnam Pro, sans-serif", color="#B9CCDE", size=12),
+        font=dict(family="Be Vietnam Pro, sans-serif", color="#33475E" if light else "#B9CCDE", size=12),
         margin=dict(l=18, r=18, t=36, b=18),
-        hoverlabel=dict(bgcolor="#0D1B2E", bordercolor="rgba(242,193,78,0.55)", font_color="#F4F8FC", font_family="Be Vietnam Pro, sans-serif"),
+        hoverlabel=dict(
+            bgcolor="#FFFFFF" if light else "#0D1B2E",
+            bordercolor="rgba(184,134,11,0.55)" if light else "rgba(242,193,78,0.55)",
+            font_color="#14233C" if light else "#F4F8FC",
+            font_family="Be Vietnam Pro, sans-serif",
+        ),
     )
-    fig.update_xaxes(gridcolor="rgba(148, 184, 220, 0.10)", zerolinecolor="rgba(148, 184, 220, 0.18)")
-    fig.update_yaxes(gridcolor="rgba(148, 184, 220, 0.10)", zerolinecolor="rgba(148, 184, 220, 0.18)")
+    grid = "rgba(30, 52, 84, 0.10)" if light else "rgba(148, 184, 220, 0.10)"
+    zero = "rgba(30, 52, 84, 0.20)" if light else "rgba(148, 184, 220, 0.18)"
+    fig.update_xaxes(gridcolor=grid, zerolinecolor=zero)
+    fig.update_yaxes(gridcolor=grid, zerolinecolor=zero)
     return fig
 
 # Refresh the browser periodically while the dashboard is open. A separate
@@ -465,6 +487,55 @@ div[data-testid="stPlotlyChart"] {
     .market-title { white-space: normal; }
     [data-testid="stMetric"] { padding: 14px 15px; }
 }
+</style>
+""")
+
+# --- Ghi đè giao diện sáng (chọn ở sidebar; mặc định tối giữ nguyên thiết kế).
+if THEME == "light":
+    st.html("""
+<style>
+.stApp {
+    background:
+        radial-gradient(1100px 520px at 85% -10%, rgba(242, 193, 78, 0.16), transparent 60%),
+        radial-gradient(900px 600px at -10% 0%, rgba(62, 110, 205, 0.12), transparent 55%),
+        linear-gradient(180deg, #F4F7FC 0%, #E9EEF6 55%, #E2EAF4 100%);
+    color: #14233C;
+}
+[data-testid="stHeader"] { background: rgba(244, 247, 252, 0.8); }
+h1, h2, h3, h4, h5, h6 { color: #14233C; }
+[data-testid="stCaptionContainer"] { color: #5A6E86; }
+[data-testid="stMarkdownContainer"] p, [data-testid="stMarkdownContainer"] li { color: #2A3C55; }
+hr { border-color: rgba(30, 52, 84, 0.14) !important; }
+[data-testid="stSidebar"] {
+    background: linear-gradient(180deg, #FFFFFF, #EEF3FA);
+    border-right: 1px solid rgba(30, 52, 84, 0.14);
+}
+[data-testid="stSidebar"] h2, [data-testid="stSidebar"] h3 { color: #14233C; }
+[data-testid="stSidebar"] p, [data-testid="stSidebar"] label { color: #40536B; }
+[data-testid="stSidebar"] [data-testid="stCaptionContainer"] { color: #68798E; }
+[data-testid="stMetric"] {
+    background: linear-gradient(150deg, rgba(255,255,255,0.95), rgba(238,243,250,0.95));
+    border-color: rgba(30, 52, 84, 0.14);
+    box-shadow: 0 8px 24px rgba(30, 52, 84, 0.08);
+}
+[data-testid="stMetricLabel"], [data-testid="stMetricLabel"] p { color: #54677F !important; }
+[data-testid="stMetricValue"] { color: #14233C !important; }
+[data-testid="stTabs"] [role="tablist"] { background: rgba(255,255,255,0.85); border-color: rgba(30, 52, 84, 0.14); }
+[data-testid="stTabs"] [data-testid="stTab"] p { color: #40536B; }
+.stButton > button, [data-testid="stDownloadButton"] > button, [data-testid="stFileUploader"] button {
+    background: linear-gradient(150deg, #FFFFFF, #EEF3FA);
+    border-color: rgba(30, 52, 84, 0.22);
+    color: #14233C;
+}
+.market-header, .hero-card, .signal-card {
+    background: linear-gradient(150deg, rgba(255,255,255,0.95), rgba(238,243,250,0.92)) !important;
+    border-color: rgba(184, 134, 11, 0.35) !important;
+    color: #14233C;
+}
+.market-title, .hero-title { color: #14233C !important; }
+.section-kicker { color: #A87400; }
+[data-testid="stDataFrame"], [data-testid="stTable"] { color: #14233C; }
+input, textarea, select { color: #14233C; }
 </style>
 """)
 
