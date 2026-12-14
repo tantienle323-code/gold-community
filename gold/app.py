@@ -64,6 +64,27 @@ st.set_page_config(
     layout="wide"
 )
 
+# --- Song ngữ VI/EN cho khung dashboard (tiêu đề, sidebar, tab, nhãn chính).
+# Nội dung phân tích dài vẫn tiếng Việt; chọn EN sẽ có ghi chú rõ.
+if "ui_lang" not in st.session_state:
+    _q = st.query_params.get("lang", "vi")
+    st.session_state["ui_lang"] = "en" if str(_q).lower() == "en" else "vi"
+_lang_choice = st.sidebar.radio(
+    "Ngôn ngữ / Language",
+    ["Tiếng Việt", "English"],
+    index=1 if st.session_state["ui_lang"] == "en" else 0,
+    horizontal=True,
+    key="ui_lang_choice",
+)
+st.session_state["ui_lang"] = "en" if _lang_choice == "English" else "vi"
+LANG = st.session_state["ui_lang"]
+
+
+def tr(vi, en):
+    """Chuỗi giao diện theo ngôn ngữ đang chọn (mặc định tiếng Việt)."""
+    return en if LANG == "en" else vi
+
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_PATH = os.path.join(BASE_DIR, 'data', 'gold_data_processed.csv')
 MODEL_PATH = os.path.join(BASE_DIR, 'models', 'gold_model.pkl')
@@ -147,9 +168,9 @@ df = load_data()
 model_payload = load_model()
 
 if df is None or df.empty:
-    st.error("Chưa tìm thấy dữ liệu đã xử lý. Hãy tải dữ liệu thị trường để tạo bộ dữ liệu dashboard.")
-    if st.button("Tải và chuẩn bị dữ liệu thị trường"):
-        with st.spinner("Đang tải dữ liệu, tính chỉ báo và kiểm định lại mô hình..."):
+    st.error(tr("Chưa tìm thấy dữ liệu đã xử lý. Hãy tải dữ liệu thị trường để tạo bộ dữ liệu dashboard.", "Processed data not found. Load market data to build the dashboard dataset."))
+    if st.button(tr("Tải và chuẩn bị dữ liệu thị trường", "Load and prepare market data")):
+        with st.spinner(tr("Đang tải dữ liệu, tính chỉ báo và kiểm định lại mô hình...", "Loading data, computing indicators and re-validating the model...")):
             refresh_market_data()
         st.cache_data.clear()
         st.rerun()
@@ -451,8 +472,8 @@ latest_row = df.iloc[-1]
 data_health = assess_market_data(df)
 data_status_label = {
     'ready': 'DATA READY',
-    'stale': 'DỮ LIỆU CHẬM',
-    'error': 'DỮ LIỆU CÓ LỖI',
+    'stale': tr('DỮ LIỆU CHẬM', 'STALE DATA'),
+    'error': tr('DỮ LIỆU CÓ LỖI', 'DATA ERROR'),
 }[data_health['status']]
 data_status_class = 'market-live' if data_health['status'] == 'ready' else 'market-stale'
 # Số ngày lịch thực tế từ phiên mới nhất đến hôm nay. Header phải hiện
@@ -467,13 +488,13 @@ st.html(f"""
     <div>
       <div class="market-kicker">KaratChat · Gold market intelligence</div>
       <div class="market-title">KaratChat</div>
-      <div class="market-subtitle">Phân tích giá vàng AI · XAU · tín hiệu · theo dõi rủi ro</div>
+      <div class="market-subtitle">{tr("Phân tích giá vàng AI · XAU · tín hiệu · theo dõi rủi ro", "AI gold analysis · XAU · signals · risk monitoring")}</div>
     </div>
   </div>
   <div class="market-meta">
     <div><span class="{data_status_class}">● {data_status_label}</span></div>
-    <div>Phiên dữ liệu mới nhất &nbsp; <strong>{latest_row['Date']:%d/%m/%Y}</strong></div>
-    <div>{data_health['row_count']:,} dòng · trễ {data_health['business_days_lag']} ngày làm việc · cách {calendar_age_days} ngày lịch</div>
+    <div>{tr("Phiên dữ liệu mới nhất", "Latest data session")} &nbsp; <strong>{latest_row['Date']:%d/%m/%Y}</strong></div>
+    <div>{data_health['row_count']:,} {tr('dòng', 'rows')} · {tr("trễ", "lag")} {data_health['business_days_lag']} {tr("ngày làm việc", "business days")} · {tr("cách", "calendar age")} {calendar_age_days} {tr("ngày lịch", "days")}</div>
   </div>
 </div>
 """)
@@ -491,8 +512,8 @@ elif data_health['calendar_age_days'] and data_health['calendar_age_days'] >= 2:
 st.sidebar.markdown("### MARKET DESK")
 st.sidebar.caption("GOLD · QUANT ANALYTICS")
 st.sidebar.divider()
-st.sidebar.subheader("Bảng điều khiển")
-if st.sidebar.button("↻ Cập nhật dữ liệu thị trường", use_container_width=True):
+st.sidebar.subheader(tr("Bảng điều khiển", "Control panel"))
+if st.sidebar.button(tr("↻ Cập nhật dữ liệu thị trường", "↻ Update market data"), use_container_width=True):
     try:
         with st.spinner("Đang tải dữ liệu, kiểm tra thay đổi và cập nhật mô hình nếu có dữ liệu mới..."):
             manual_status = run_refresh_if_due(
@@ -510,13 +531,13 @@ if st.sidebar.button("↻ Cập nhật dữ liệu thị trường", use_contain
             st.cache_data.clear()
             st.rerun()
 
-st.sidebar.caption(f"Phiên dữ liệu mới nhất: {latest_row['Date']:%d/%m/%Y}")
+st.sidebar.caption(tr(f"Phiên dữ liệu mới nhất: {latest_row['Date']:%d/%m/%Y}", f"Latest data session: {latest_row['Date']:%d/%m/%Y}"))
 refresh_schedule = (
     "mỗi ngày"
     if AUTO_REFRESH_INTERVAL_MINUTES == DEFAULT_REFRESH_INTERVAL_MINUTES
     else f"mỗi {AUTO_REFRESH_INTERVAL_MINUTES} phút"
 )
-st.sidebar.caption(f"Tự cập nhật: {refresh_schedule} khi dashboard mở")
+st.sidebar.caption(tr(f"Tự cập nhật: {refresh_schedule} khi dashboard mở", f"Auto-refresh: {refresh_schedule} while the dashboard is open"))
 if auto_refresh_status.get("status") == "error":
     st.sidebar.warning(
         "Lần cập nhật tự động gần nhất thất bại: "
@@ -524,7 +545,7 @@ if auto_refresh_status.get("status") == "error":
     )
 elif auto_refresh_status.get("last_success_utc"):
     st.sidebar.caption(f"Lần kiểm tra tự động thành công gần nhất (UTC): {auto_refresh_status['last_success_utc']}")
-with st.sidebar.expander("Chất lượng và độ mới dữ liệu"):
+with st.sidebar.expander(tr("Chất lượng và độ mới dữ liệu", "Data quality and freshness")):
     st.write(f"Trạng thái: **{data_status_label}**")
     st.write(f"Số bản ghi: {data_health['row_count']:,}")
     st.write(f"Trễ: {data_health['business_days_lag']} ngày làm việc")
@@ -535,56 +556,57 @@ with st.sidebar.expander("Chất lượng và độ mới dữ liệu"):
     else:
         st.success("Không phát hiện ngày trùng, giá đóng cửa lỗi hoặc ngày tương lai.")
 num_days = st.sidebar.slider(
-    "Khoảng thời gian biểu đồ (phiên)",
+    tr("Khoảng thời gian biểu đồ (phiên)", "Chart range (sessions)"),
     min_value=1,
     max_value=len(df),
     value=min(180, len(df)),
 )
 
-st.sidebar.subheader("Theo dõi rủi ro")
-enable_layer1 = st.sidebar.checkbox("Cảnh báo biến động", value=True)
-enable_layer2 = st.sidebar.checkbox("Điều chỉnh vị thế theo biến động", value=True)
-enable_layer3 = st.sidebar.checkbox("Phân tích tin tức", value=True)
+st.sidebar.subheader(tr("Theo dõi rủi ro", "Risk monitoring"))
+enable_layer1 = st.sidebar.checkbox(tr("Cảnh báo biến động", "Volatility alerts"), value=True)
+enable_layer2 = st.sidebar.checkbox(tr("Điều chỉnh vị thế theo biến động", "Volatility position sizing"), value=True)
+enable_layer3 = st.sidebar.checkbox(tr("Phân tích tin tức", "News analysis"), value=True)
 
-st.sidebar.subheader("Cảnh báo Telegram")
+st.sidebar.subheader(tr("Cảnh báo Telegram", "Telegram alerts"))
 telegram_direction_filter = st.sidebar.selectbox(
-    "Cho phép gửi hướng",
+    tr("Cho phép gửi hướng", "Allowed signal direction"),
     ['Tất cả', 'Chỉ tín hiệu tăng', 'Chỉ tín hiệu giảm'],
     key='telegram_direction_filter_v2',
+    format_func=lambda v: {'Tất cả': 'All', 'Chỉ tín hiệu tăng': 'Up signals only', 'Chỉ tín hiệu giảm': 'Down signals only'}.get(v, v) if LANG == 'en' else v,
 )
 telegram_min_confidence = st.sidebar.slider(
-    "Điểm xác suất tối thiểu để gửi (%)",
+    tr("Điểm xác suất tối thiểu để gửi (%)", "Minimum probability score to send (%)"),
     min_value=50,
     max_value=95,
     value=60,
     step=5,
     key='telegram_min_confidence',
 )
-st.sidebar.caption("Chỉ gửi khi bạn chủ động bấm nút; ứng dụng không tự gửi tin.")
+st.sidebar.caption(tr("Chỉ gửi khi bạn chủ động bấm nút; ứng dụng không tự gửi tin.", "Only sent when you press the button; the app never sends automatically."))
 
-st.sidebar.subheader("Cảnh báo giá theo ngưỡng")
+st.sidebar.subheader(tr("Cảnh báo giá theo ngưỡng", "Price threshold alerts"))
 st.sidebar.caption(
     "Đặt ngưỡng 0 nghĩa là tắt ngưỡng đó. Cảnh báo hiện nổi bật ở "
     "Tab 1 (GC=F) và Tab 4 (SJC) ngay khi giá vượt ngưỡng."
 )
 alert_gold_upper = st.sidebar.number_input(
-    "GC=F vượt lên trên (USD/oz)", min_value=0.0, value=0.0, step=10.0,
+    tr("GC=F vượt lên trên (USD/oz)", "GC=F rises above (USD/oz)"), min_value=0.0, value=0.0, step=10.0,
     key='alert_gold_upper',
 )
 alert_gold_lower = st.sidebar.number_input(
-    "GC=F giảm xuống dưới (USD/oz)", min_value=0.0, value=0.0, step=10.0,
+    tr("GC=F giảm xuống dưới (USD/oz)", "GC=F falls below (USD/oz)"), min_value=0.0, value=0.0, step=10.0,
     key='alert_gold_lower',
 )
 alert_sjc_upper = st.sidebar.number_input(
-    "SJC bán ra vượt lên trên (₫/lượng)", min_value=0.0, value=0.0,
+    tr("SJC bán ra vượt lên trên (₫/lượng)", "SJC sell price rises above (₫/luong)"), min_value=0.0, value=0.0,
     step=500_000.0, format="%.0f", key='alert_sjc_upper',
 )
 alert_sjc_lower = st.sidebar.number_input(
-    "SJC bán ra giảm xuống dưới (₫/lượng)", min_value=0.0, value=0.0,
+    tr("SJC bán ra giảm xuống dưới (₫/lượng)", "SJC sell price falls below (₫/luong)"), min_value=0.0, value=0.0,
     step=500_000.0, format="%.0f", key='alert_sjc_lower',
 )
 alert_telegram_enabled = st.sidebar.checkbox(
-    "Gửi cảnh báo giá qua Telegram khi vượt ngưỡng",
+    tr("Gửi cảnh báo giá qua Telegram khi vượt ngưỡng", "Send Telegram price alerts on threshold breach"),
     value=False,
     key='alert_telegram_enabled',
     help=(
@@ -594,9 +616,9 @@ alert_telegram_enabled = st.sidebar.checkbox(
     ),
 )
 
-st.sidebar.subheader("Đẩy tín hiệu sang KaratChat")
+st.sidebar.subheader(tr("Đẩy tín hiệu sang KaratChat", "Push signals to KaratChat"))
 chat_push_enabled = st.sidebar.checkbox(
-    "Đẩy tín hiệu sang KaratChat",
+    tr("Đẩy tín hiệu sang KaratChat", "Push signals to KaratChat"),
     value=False,
     key='chat_push_enabled',
     help=(
@@ -726,15 +748,16 @@ def _release_inactive_alert_keys(active_alerts, key_prefixes=None):
         st.session_state[state_key] = kept
 
 
-st.sidebar.subheader("Chỉ báo trên biểu đồ")
-show_sma = st.sidebar.checkbox("Đường trung bình SMA", value=True)
-show_bb = st.sidebar.checkbox("Dải Bollinger", value=True)
-show_daily_vol = st.sidebar.checkbox("Lợi suất hàng ngày", value=True)
+st.sidebar.subheader(tr("Chỉ báo trên biểu đồ", "Chart indicators"))
+show_sma = st.sidebar.checkbox(tr("Đường trung bình SMA", "SMA moving average"), value=True)
+show_bb = st.sidebar.checkbox(tr("Dải Bollinger", "Bollinger Bands"), value=True)
+show_daily_vol = st.sidebar.checkbox(tr("Lợi suất hàng ngày", "Daily returns"), value=True)
 chart_type = st.sidebar.radio(
-    "Kiểu biểu đồ giá",
+    tr("Kiểu biểu đồ giá", "Price chart type"),
     ["Đường", "Nến"],
     index=0,
     key='price_chart_type',
+    format_func=lambda v: {'Đường': 'Line', 'Nến': 'Candlestick'}.get(v, v) if LANG == 'en' else v,
     help="Nến dùng dữ liệu Open/High/Low/Close có sẵn; thiếu cột OHLC thì tự lùi về biểu đồ đường.",
 )
 
@@ -742,12 +765,14 @@ df_view = df.tail(num_days).copy()
 forecast_history = pd.DataFrame()
 
 tab1, tab2, tab3, tab4, tab5 = st.tabs([
-    "Thị trường & tín hiệu",
-    "Hiệu suất chiến lược",
-    "Chất lượng mô hình",
-    "Giá vàng SJC",
-    "Tổng quan đồ án",
+    tr("Thị trường & tín hiệu", "Market & signals"),
+    tr("Hiệu suất chiến lược", "Strategy performance"),
+    tr("Chất lượng mô hình", "Model quality"),
+    tr("Giá vàng SJC", "SJC gold price"),
+    tr("Tổng quan đồ án", "Project overview"),
 ])
+if LANG == "en":
+    st.caption("Interface labels are in English; detailed analysis content remains in Vietnamese.")
 
 @st.cache_data(ttl=30, show_spinner=False)
 def _cached_live_gold():
@@ -1134,7 +1159,7 @@ with tab1:
                        f"Biến động thường niên hiện tại: `{current_vol:.1f}%`. Đây là chỉ báo tham khảo, không phải khuyến nghị đầu tư.")
 
     if enable_layer3:
-        st.subheader("Tin tức & rủi ro địa chính trị")
+        st.subheader(tr("Tin tức & rủi ro địa chính trị", "News & geopolitical risk"))
         if st.button("Làm mới tin tức", key="refresh_news"):
             st.session_state['news_refresh_key'] = st.session_state.get('news_refresh_key', 0) + 1
         refresh_key = st.session_state.get('news_refresh_key', 0)
@@ -1177,7 +1202,7 @@ with tab1:
                     st.warning("Không thể dịch một số tiêu đề; các tin đó đang hiển thị bằng ngôn ngữ gốc.")
             st.caption("Tin và liên kết bài gốc lấy từ Google News RSS; tiêu đề được dịch sang tiếng Việt, kèm nguyên văn để đối chiếu. Bản dịch máy có thể chưa chính xác tuyệt đối. Bản dịch được lưu tối đa 24 giờ; tin RSS tối đa 15 phút. Điểm cảm xúc chỉ dựa trên từ khóa tiêu đề gốc.")
 
-    st.subheader("Giá vàng và chỉ báo kỹ thuật")
+    st.subheader(tr("Giá vàng và chỉ báo kỹ thuật", "Gold price and technical indicators"))
     fig = go.Figure()
     ohlc_cols = {'Open', 'High', 'Low', 'Close'}
     use_candlestick = (
@@ -1214,7 +1239,7 @@ with tab1:
     st.plotly_chart(fig, width="stretch")
 
     if show_daily_vol and 'Daily_Return_Pct' in df_view.columns:
-        st.subheader("Lợi suất theo phiên")
+        st.subheader(tr("Lợi suất theo phiên", "Returns by session"))
         colors = ['#54C99A' if val >= 0 else '#F07178' for val in df_view['Daily_Return_Pct']]
         fig_d = go.Figure()
         fig_d.add_trace(go.Bar(x=df_view['Date'], y=df_view['Daily_Return_Pct'], marker_color=colors, name="Lợi suất (%)"))
@@ -1246,7 +1271,7 @@ def _render_live_sjc():
     cache. Không lấy được thì báo nhẹ một dòng, phần
     lịch sử CSV bên dưới vẫn hiển thị bình thường.
     """
-    st.subheader("Giá SJC trực tiếp")
+    st.subheader(tr("Giá SJC trực tiếp", "Live SJC price"))
     live = _cached_live_sjc()
     if live is None:
         st.caption(
@@ -1292,7 +1317,7 @@ live_sjc_strip = (
 
 # ================= TAB 4: VIETNAM SJC QUOTES =================
 with tab4:
-    st.subheader("Giá vàng miếng SJC Việt Nam")
+    st.subheader(tr("Giá vàng miếng SJC Việt Nam", "Vietnam SJC gold bar price"))
     live_sjc_strip()
     st.caption(
         "Khối trực tiếp phía trên tự động lấy giá từ bảng giá PNJ (dự phòng: vang.today). "
@@ -1634,7 +1659,7 @@ with tab4:
 
 # ================= TAB 2: BACKTEST QUANT =================
 with tab2:
-    st.subheader("Hiệu suất mô phỏng")
+    st.subheader(tr("Hiệu suất mô phỏng", "Backtest performance"))
     st.caption("Backtest dùng duy nhất dự báo ngoài mẫu theo walk-forward; kết quả lịch sử không đảm bảo hiệu suất tương lai.")
 
     if model_payload is not None and model_payload.get('oos_predictions'):
@@ -1715,7 +1740,7 @@ with tab2:
 
 # ================= TAB 3: MODEL DIAGNOSTICS =================
 with tab3:
-    st.subheader("Chất lượng mô hình")
+    st.subheader(tr("Chất lượng mô hình", "Model quality"))
     st.caption("Các chỉ số chính được tính trên dự báo ngoài mẫu theo walk-forward; các mô hình chỉ được chọn bằng validation.")
     if model_payload is not None:
         metrics = model_payload['metrics']
@@ -1817,7 +1842,7 @@ with tab3:
                     alt="So sánh mô hình dự báo lợi suất trên tập validation",
                 )
 
-        st.subheader("Theo dõi dự báo thực tế")
+        st.subheader(tr("Theo dõi dự báo thực tế", "Live forecast tracking"))
         st.caption(
             "Dự báo được lưu cục bộ theo ngày và phiên bản mô hình; kết quả chỉ được chấm "
             "khi dữ liệu giá của phiên kế tiếp đã có. Xác suất phân lớp chưa hiệu chuẩn."
@@ -2132,7 +2157,7 @@ with tab3:
 
 # ================= TAB 5: PROJECT SUMMARY =================
 with tab5:
-    st.subheader("Tổng quan và phương pháp thực hiện")
+    st.subheader(tr("Tổng quan và phương pháp thực hiện", "Overview and methodology"))
     st.caption(
         "Trang tóm tắt được tạo từ cấu hình và kết quả mô hình hiện có, "
         "có thể dùng làm nội dung tham khảo khi thuyết trình."
