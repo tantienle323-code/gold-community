@@ -13,6 +13,7 @@ from src.data_quality import assess_market_data
 from src.forecast_tracking import summarize_forecast_history, update_forecast_history
 from src.auto_refresh import (
     DEFAULT_REFRESH_INTERVAL_MINUTES,
+    USER_REFRESH_ERROR_MESSAGE,
     run_refresh_if_due,
 )
 from src.refresh_pipeline import refresh_market_data as run_market_refresh_pipeline
@@ -183,7 +184,7 @@ try:
 except (OSError, RuntimeError, TimeoutError, ValueError) as auto_refresh_error:
     auto_refresh_status = {
         "status": "error",
-        "message": str(auto_refresh_error),
+        "user_message": USER_REFRESH_ERROR_MESSAGE,
     }
 
 df = load_data()
@@ -200,11 +201,13 @@ if df is None or df.empty:
     
 st.html("""
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:ital,wght@0,400;0,500;0,600;0,700;0,800;0,900;1,400;1,600&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:ital,wght@0,400;0,500;0,600;0,700;0,800;0,900;1,400;1,600&family=Patrick+Hand&display=swap');
 
 /* ===== Hệ thiết kế Sky San Hô 14/12/2026: xanh da trời #0EA5E9 chính, san hô #FF6B5E điểm nhấn.
    Phông chữ 15/12/2026: Be Vietnam Pro (thiết kế riêng cho tiếng Việt,
-   đủ dấu, nhiều độ đậm) nạp từ Google Fonts, dự phòng system-ui.
+   đủ dấu, nhiều độ đậm) cho nội dung/số liệu/nút; Patrick Hand (chữ
+   viết tay gọn, trưởng thành, hỗ trợ subset tiếng Việt) cho tiêu đề
+   và điểm nhấn. Cả hai nạp từ Google Fonts, dự phòng system-ui.
    Font CHỈ scope vào phần tử chữ — tuyệt đối không dùng selector
    phổ quát (dấu sao) vì sẽ phá font icon Material của Streamlit
    (icon upload/dropdown/stepper biến thành chữ chồng nhau). */
@@ -268,6 +271,19 @@ h1, h2, h3 { font-weight: 800 !important; }
 h4, h5, h6 { font-weight: 700 !important; }
 h2 { font-size: 1.35rem !important; margin-top: 1.7rem !important; }
 h3 { font-size: 1.08rem !important; }
+/* Chữ viết tay cho tiêu đề/điểm nhấn (yêu cầu 15/12/2026): Patrick Hand
+   chỉ có một độ đậm nên bỏ đậm giả, tăng nhẹ cỡ chữ vì nét viết tay
+   trông nhỏ hơn phông in cùng cỡ. Nội dung/số liệu vẫn Be Vietnam Pro. */
+h1, h2, h3, .market-title, .market-kicker, .section-kicker, .hero-title {
+    font-family: 'Patrick Hand', 'Be Vietnam Pro', 'Segoe UI', cursive !important;
+    font-weight: 400 !important;
+    letter-spacing: 0.01em;
+}
+h1 { font-size: 2.3rem !important; }
+h2 { font-size: 1.62rem !important; }
+h3 { font-size: 1.34rem !important; }
+.market-title { font-size: 1.95rem !important; line-height: 1.15; }
+.market-kicker, .section-kicker { font-size: 0.92rem !important; letter-spacing: 0.08em !important; }
 [data-testid="stCaptionContainer"] { color: #93A9BF; }
 [data-testid="stMarkdownContainer"] p { line-height: 1.68; color: #D7E3EF; }
 hr { border-color: rgba(148, 184, 220, 0.14) !important; }
@@ -654,11 +670,17 @@ if st.sidebar.button(tr("↻ Cập nhật dữ liệu thị trường", "↻ Upd
                 interval_minutes=AUTO_REFRESH_INTERVAL_MINUTES,
                 force=True,
             )
-    except (OSError, RuntimeError, TimeoutError, ValueError) as error:
-        st.error(f"Không thể cập nhật thị trường: {error}")
+    except (OSError, RuntimeError, TimeoutError, ValueError):
+        st.error(tr(
+            "Chưa cập nhật được dữ liệu thị trường. " + USER_REFRESH_ERROR_MESSAGE,
+            "Market data could not be updated yet. The previous model is kept and the app will retry on the next refresh.",
+        ))
     else:
         if manual_status.get("status") == "error":
-            st.error(f"Cập nhật thất bại: {manual_status.get('message', 'Lỗi không rõ')}")
+            st.error(tr(
+                "Chưa cập nhật được dữ liệu thị trường. " + USER_REFRESH_ERROR_MESSAGE,
+                "Market data could not be updated yet. The previous model is kept and the app will retry on the next refresh.",
+            ))
         else:
             st.cache_data.clear()
             st.rerun()
@@ -671,10 +693,15 @@ refresh_schedule = (
 )
 st.sidebar.caption(tr(f"Tự cập nhật: {refresh_schedule} khi dashboard mở", f"Auto-refresh: {refresh_schedule} while the dashboard is open"))
 if auto_refresh_status.get("status") == "error":
-    st.sidebar.warning(
-        "Lần cập nhật tự động gần nhất thất bại: "
-        + str(auto_refresh_status.get("message", ""))[:220]
-    )
+    # Chỉ hiện câu thân thiện; chi tiết kỹ thuật nằm trong
+    # data/auto_refresh_status.json, không đưa lên sidebar.
+    st.sidebar.warning(tr(
+        "Lần cập nhật tự động gần nhất chưa thành công. "
+        + USER_REFRESH_ERROR_MESSAGE,
+        "The latest automatic refresh did not succeed. "
+        "The previous model is kept and the app will retry "
+        "on the next refresh.",
+    ))
 elif auto_refresh_status.get("last_success_utc"):
     st.sidebar.caption(f"Lần kiểm tra tự động thành công gần nhất (UTC): {auto_refresh_status['last_success_utc']}")
 with st.sidebar.expander(tr("Chất lượng và độ mới dữ liệu", "Data quality and freshness")):

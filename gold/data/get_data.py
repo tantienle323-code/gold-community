@@ -218,6 +218,57 @@ def fetch_ticker_history(name, symbol):
     raise ValueError(message)
 
 
+def merge_daily_asset_frames(frames):
+    """Ghép các mã theo ngày lịch, không theo timestamp chính xác.
+
+    Yahoo đóng dấu giờ khác nhau theo mã: vàng (GC=F) lúc 00:00,
+    lợi suất 10Y (^TNX) lúc 08:20, S&P 500 (^GSPC) lúc 09:30.
+    Ghép theo timestamp chính xác khiến ^TNX không khớp phiên nào
+    (cột US10Y_Yield trống toàn bộ) và ^GSPC chỉ khớp vài phiên
+    nửa ngày mà vàng cũng đóng dấu 09:30 — phần còn lại bị ffill
+    thành một giá trị cũ kéo dài hàng trăm phiên. Chuẩn hoá mọi
+    mốc về đầu ngày lịch trước khi ghép để mỗi phiên khớp đúng
+    giá trị của chính ngày đó.
+    """
+    normalized = []
+
+    for frame in frames:
+        frame = frame.copy()
+        dates = pd.to_datetime(frame["Date"])
+
+        if dates.dt.tz is not None:
+            dates = dates.dt.tz_localize(None)
+
+        frame["Date"] = dates.dt.normalize()
+
+        # Sau khi bỏ phần giờ, một ngày có thể trùng nhau;
+        # giữ bản ghi cuối cùng của ngày.
+        frame = (
+            frame.sort_values("Date")
+            .drop_duplicates(subset="Date", keep="last")
+        )
+        normalized.append(frame)
+
+    merged_df = normalized[0]
+
+    for frame in normalized[1:]:
+        merged_df = pd.merge(
+            merged_df,
+            frame,
+            on="Date",
+            how="left",
+        )
+
+    merged_df = (
+        merged_df.sort_values("Date")
+        .reset_index(drop=True)
+    )
+
+    # Chỉ điền tiếp giá trị đã biết từ quá khứ,
+    # không lấy dữ liệu tương lai điền ngược về trước.
+    return merged_df.ffill()
+
+
 def fetch_comprehensive_financial_data():
     print("==================================================")
     print("   FETCHING MULTI-ASSET FINANCIAL DATA")
@@ -238,11 +289,6 @@ def fetch_comprehensive_financial_data():
         print(f"-> Downloading {name} ({symbol})...")
 
         data = fetch_ticker_history(name, symbol)
-
-        data["Date"] = (
-            pd.to_datetime(data["Date"])
-            .dt.tz_localize(None)
-        )
 
         if name == "Gold":
             required_columns = [
@@ -279,24 +325,7 @@ def fetch_comprehensive_financial_data():
 
     print("-> Merging macroeconomic asset data...")
 
-    merged_df = df_list[0]
-
-    for df_sub in df_list[1:]:
-        merged_df = pd.merge(
-            merged_df,
-            df_sub,
-            on="Date",
-            how="left",
-        )
-
-    merged_df = (
-        merged_df.sort_values("Date")
-        .reset_index(drop=True)
-    )
-
-    # Chỉ điền tiếp giá trị đã biết từ quá khứ,
-    # không lấy dữ liệu tương lai điền ngược về trước.
-    merged_df = merged_df.ffill()
+    merged_df = merge_daily_asset_frames(df_list)
 
     if (
         merged_df.empty
