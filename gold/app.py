@@ -458,11 +458,15 @@ div[data-testid="stPlotlyChart"] {
    Font chỉ scope vào chính phần tử link này, không dùng
    selector phổ quát để tránh phá font icon Material. */
 .chat-home-link {
-    display: block;
-    margin-top: 0.55rem;
-    padding: 0.58rem 1rem;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 52px;
+    height: 52px;
+    margin: 0.55rem auto 0;
+    padding: 0;
     border: 1px solid rgba(255, 107, 94, 0.75);
-    border-radius: 12px;
+    border-radius: 999px;
     background: linear-gradient(135deg, #7DD3FC, #0EA5E9 55%, #0284C7);
     box-shadow: 0 8px 22px rgba(255, 107, 94, 0.22);
     color: #1A1405 !important;
@@ -479,6 +483,26 @@ div[data-testid="stPlotlyChart"] {
     transform: translateY(-1px);
     filter: brightness(1.05);
     box-shadow: 0 12px 28px rgba(255, 107, 94, 0.32);
+}
+/* Ký hiệu SVG vẽ tay (chỉ mũi tên quay lại):
+   emoji 💬 render mờ như cục mây trên một số máy nên không dùng. */
+.chat-home-icon {
+    flex: 0 0 auto;
+    width: 36px;
+    height: 36px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 999px;
+    background: #FFFFFF;
+    box-shadow: 0 2px 8px rgba(15, 42, 67, 0.25);
+}
+.chat-home-icon {
+    color: #D93F30;
+    font-family: 'Segoe UI', system-ui, sans-serif;
+    font-size: 24px;
+    font-weight: 800;
+    line-height: 1;
 }
 
 @media (max-width: 760px) {
@@ -719,9 +743,13 @@ else:
 # hoặc https://chat.tenmiencuaban.vn). Mặc định local như cũ.
 # Lưu ý: khác CHAT_API_URL (địa chỉ server-to-server để bot đẩy tín hiệu).
 CHAT_PUBLIC_URL = os.getenv("CHAT_PUBLIC_URL", "http://127.0.0.1:8000").strip().rstrip("/") or "http://127.0.0.1:8000"
+# Chỉ ký hiệu mũi tên quay lại, không chữ. Dùng ký tự ← thay SVG
+# vì bộ lọc HTML của Streamlit gỡ bỏ thẻ svg khi render.
+_CHAT_HOME_ICON = '<span class="chat-home-icon" aria-hidden="true">←</span>'
 st.sidebar.html(
     f'<a class="chat-home-link" href="{html.escape(CHAT_PUBLIC_URL, quote=True)}" '
-    'target="_blank" rel="noopener noreferrer">💬 Về KaratChat</a>'
+    'target="_blank" rel="noopener noreferrer" '
+    f'title="Về KaratChat" aria-label="Về KaratChat">{_CHAT_HOME_ICON}</a>'
 )
 
 
