@@ -272,24 +272,17 @@ def regression_metrics(actual, predicted):
 
 
 def _next_session_returns(dataframe):
-    """Căn chỉnh Target với lợi suất thực tế của phiên kế tiếp."""
-    target_is_known = dataframe["Target"].notna()
+    """Lợi suất thực tế của phiên kế tiếp, giữ nguyên chỉ số hàng.
 
-    next_returns = (
-        (
-            dataframe["Close"].shift(-1)
-            / dataframe["Close"]
-            - 1
-        ) * 100
-    ).loc[target_is_known].reset_index(drop=True)
-
-    if next_returns.isna().any():
-        raise ValueError(
-            "Không thể căn chỉnh lợi suất phiên kế tiếp "
-            "với các nhãn Target."
-        )
-
-    return next_returns
+    Giữ chỉ số gốc để nơi gọi lọc cùng một mặt nạ hàng cho cả
+    đặc trưng, nhãn và lợi suất — tránh lệch căn chỉnh khi một
+    số hàng bị loại vì thiếu đặc trưng.
+    """
+    return (
+        dataframe["Close"].shift(-1)
+        / dataframe["Close"]
+        - 1
+    ) * 100
 
 
 def _model_factories():
@@ -388,10 +381,55 @@ def train_and_evaluate():
         if col not in ignore_cols
     ]
 
-    labeled_df = (
-        df.dropna(subset=["Target"])
-        .reset_index(drop=True)
+    # Hàng/cột thiếu dữ liệu không được làm sập huấn luyện
+    # (GradientBoosting không nhận NaN): cột đặc trưng trống
+    # toàn bộ — chỉ số phụ trợ mà nguồn chưa cấp được — bị loại
+    # khỏi đặc trưng thay vì bịa số thay thế; hàng còn thiếu ở
+    # đặc trưng có dữ liệu thật bị loại khỏi tập huấn luyện.
+    # Phương pháp mô hình và tỷ lệ chia 70/15/15 giữ nguyên,
+    # chỉ áp trên các quan sát đầy đủ còn lại.
+    df[feature_cols] = df[feature_cols].replace(
+        [np.inf, -np.inf],
+        np.nan,
     )
+
+    empty_feature_cols = [
+        col
+        for col in feature_cols
+        if df[col].isna().all()
+    ]
+
+    if empty_feature_cols:
+        print(
+            "Bỏ qua cột đặc trưng trống toàn bộ "
+            "(nguồn chưa có dữ liệu): "
+            + ", ".join(empty_feature_cols)
+        )
+        feature_cols = [
+            col
+            for col in feature_cols
+            if col not in empty_feature_cols
+        ]
+
+    next_return_all = _next_session_returns(df)
+
+    complete_rows = (
+        df["Target"].notna()
+        & df[feature_cols].notna().all(axis=1)
+        & next_return_all.notna()
+    )
+
+    dropped_rows = int(
+        (df["Target"].notna() & ~complete_rows).sum()
+    )
+
+    if dropped_rows:
+        print(
+            f"Bỏ qua {dropped_rows} hàng có nhãn nhưng thiếu "
+            "đặc trưng/lợi suất phiên kế tiếp."
+        )
+
+    labeled_df = df.loc[complete_rows].reset_index(drop=True)
 
     if labeled_df.empty:
         raise ValueError(
@@ -401,13 +439,10 @@ def train_and_evaluate():
     X = labeled_df[feature_cols]
     y = labeled_df["Target"].astype(int)
 
-    next_return = _next_session_returns(df)
-
-    if len(next_return) != len(labeled_df):
-        raise ValueError(
-            "Không thể căn chỉnh lợi suất phiên kế tiếp "
-            "với các nhãn Target."
-        )
+    next_return = (
+        next_return_all.loc[complete_rows]
+        .reset_index(drop=True)
+    )
 
     train_end, validation_end = temporal_split_indices(
         len(labeled_df)

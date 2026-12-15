@@ -13,6 +13,7 @@ from src.data_quality import assess_market_data
 from src.forecast_tracking import summarize_forecast_history, update_forecast_history
 from src.auto_refresh import (
     DEFAULT_REFRESH_INTERVAL_MINUTES,
+    USER_REFRESH_ERROR_MESSAGE,
     run_refresh_if_due,
 )
 from src.refresh_pipeline import refresh_market_data as run_market_refresh_pipeline
@@ -183,7 +184,7 @@ try:
 except (OSError, RuntimeError, TimeoutError, ValueError) as auto_refresh_error:
     auto_refresh_status = {
         "status": "error",
-        "message": str(auto_refresh_error),
+        "user_message": USER_REFRESH_ERROR_MESSAGE,
     }
 
 df = load_data()
@@ -200,18 +201,43 @@ if df is None or df.empty:
     
 st.html("""
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:ital,wght@0,400;0,500;0,600;0,700;0,800;0,900;1,400;1,600&family=Patrick+Hand&display=swap');
 
 /* ===== Hệ thiết kế Sky San Hô 14/12/2026: xanh da trời #0EA5E9 chính, san hô #FF6B5E điểm nhấn.
+   Phông chữ 15/12/2026: Be Vietnam Pro (thiết kế riêng cho tiếng Việt,
+   đủ dấu, nhiều độ đậm) cho nội dung/số liệu/nút; Patrick Hand (chữ
+   viết tay gọn, trưởng thành, hỗ trợ subset tiếng Việt) cho tiêu đề
+   và điểm nhấn. Cả hai nạp từ Google Fonts, dự phòng system-ui.
    Font CHỈ scope vào phần tử chữ — tuyệt đối không dùng selector
-   phổ quát (dấu sao) vì sẽ phá font icon Material của Streamlit. */
+   phổ quát (dấu sao) vì sẽ phá font icon Material của Streamlit
+   (icon upload/dropdown/stepper biến thành chữ chồng nhau). */
 h1, h2, h3, h4, h5, h6, p, label, li, td, th, input, textarea, select, button,
 [data-testid="stMarkdownContainer"],
 [data-testid="stCaptionContainer"],
 [data-testid="stMetricLabel"],
 [data-testid="stMetricValue"],
-[data-testid="stMetricDelta"] {
-    font-family: 'Be Vietnam Pro', 'Segoe UI', system-ui, sans-serif;
+[data-testid="stMetricDelta"],
+[data-testid="stWidgetLabel"],
+[data-testid="stAlert"],
+[data-testid="stExpander"] summary,
+[data-testid="stTabs"] [data-testid="stTab"],
+[data-testid="stToast"],
+[data-testid="stSidebar"] [data-testid="stMarkdownContainer"],
+[data-baseweb="select"],
+[data-baseweb="input"],
+[data-baseweb="textarea"],
+[role="listbox"] [role="option"],
+.market-header, .market-kicker, .market-title, .market-subtitle,
+.market-meta, .market-live, .market-stale, .section-kicker {
+    font-family: 'Be Vietnam Pro', 'Segoe UI', system-ui, -apple-system, sans-serif;
+}
+/* Số liệu giá thẳng cột, không nhảy bề rộng khi cập nhật. */
+[data-testid="stMetricValue"],
+[data-testid="stMetricDelta"],
+.market-meta, td, th,
+[data-testid="stNumberInput"] input {
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" 1;
 }
 
 .stApp {
@@ -220,6 +246,9 @@ h1, h2, h3, h4, h5, h6, p, label, li, td, th, input, textarea, select, button,
         radial-gradient(900px 600px at -10% 0%, rgba(38, 92, 158, 0.22), transparent 55%),
         linear-gradient(180deg, #0B1B2B 0%, #081726 45%, #071423 100%);
     color: #EDF3FA;
+    /* Chỉ làm mượt nét chữ, không đặt font-family ở đây. */
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
 }
 [data-testid="stHeader"] {
     background: rgba(6, 13, 24, 0.72);
@@ -231,9 +260,30 @@ h1, h2, h3, h4, h5, h6, p, label, li, td, th, input, textarea, select, button,
     padding-top: 2.6rem;
     padding-bottom: 4rem;
 }
-h1, h2, h3 { color: #F4F8FC; letter-spacing: -0.02em; font-weight: 700; }
+h1, h2, h3 { color: #F4F8FC; letter-spacing: -0.025em; font-weight: 800; }
+h4, h5, h6 { letter-spacing: -0.015em; font-weight: 700; }
+/* Streamlit đặt phông tiêu đề bằng class riêng có độ ưu tiên cao hơn
+   selector phần tử, nên phải khẳng định lại ở đây (vẫn scope tiêu đề). */
+h1, h2, h3, h4, h5, h6 {
+    font-family: 'Be Vietnam Pro', 'Segoe UI', system-ui, sans-serif !important;
+}
+h1, h2, h3 { font-weight: 800 !important; }
+h4, h5, h6 { font-weight: 700 !important; }
 h2 { font-size: 1.35rem !important; margin-top: 1.7rem !important; }
 h3 { font-size: 1.08rem !important; }
+/* Chữ viết tay cho tiêu đề/điểm nhấn (yêu cầu 15/12/2026): Patrick Hand
+   chỉ có một độ đậm nên bỏ đậm giả, tăng nhẹ cỡ chữ vì nét viết tay
+   trông nhỏ hơn phông in cùng cỡ. Nội dung/số liệu vẫn Be Vietnam Pro. */
+h1, h2, h3, .market-title, .market-kicker, .section-kicker, .hero-title {
+    font-family: 'Patrick Hand', 'Be Vietnam Pro', 'Segoe UI', cursive !important;
+    font-weight: 400 !important;
+    letter-spacing: 0.01em;
+}
+h1 { font-size: 2.3rem !important; }
+h2 { font-size: 1.62rem !important; }
+h3 { font-size: 1.34rem !important; }
+.market-title { font-size: 1.95rem !important; line-height: 1.15; }
+.market-kicker, .section-kicker { font-size: 0.92rem !important; letter-spacing: 0.08em !important; }
 [data-testid="stCaptionContainer"] { color: #93A9BF; }
 [data-testid="stMarkdownContainer"] p { line-height: 1.68; color: #D7E3EF; }
 hr { border-color: rgba(148, 184, 220, 0.14) !important; }
@@ -293,6 +343,7 @@ hr { border-color: rgba(148, 184, 220, 0.14) !important; }
     -webkit-backdrop-filter: blur(12px);
 }
 [data-testid="stTabs"] [data-testid="stTab"] {
+    font-family: 'Be Vietnam Pro', 'Segoe UI', system-ui, sans-serif;
     color: #A9BFD4;
     font-weight: 600;
     padding: 0.62rem 1.15rem;
@@ -318,6 +369,7 @@ hr { border-color: rgba(148, 184, 220, 0.14) !important; }
 .stButton > button,
 [data-testid="stDownloadButton"] > button,
 [data-testid="stFileUploader"] button {
+    font-family: 'Be Vietnam Pro', 'Segoe UI', system-ui, sans-serif !important;
     border-radius: 12px;
     border: 1px solid rgba(148, 184, 220, 0.28);
     background: linear-gradient(150deg, rgba(28, 50, 80, 0.9), rgba(14, 29, 50, 0.9));
@@ -340,6 +392,7 @@ hr { border-color: rgba(148, 184, 220, 0.14) !important; }
 [data-testid="stSelectbox"] > div > div,
 [data-testid="stNumberInput"] > div > div,
 [data-testid="stTextInput"] > div > div {
+    font-family: 'Be Vietnam Pro', 'Segoe UI', system-ui, sans-serif;
     background: rgba(10, 22, 40, 0.78);
     border: 1px solid rgba(148, 184, 220, 0.24);
     border-radius: 12px;
@@ -458,11 +511,15 @@ div[data-testid="stPlotlyChart"] {
    Font chỉ scope vào chính phần tử link này, không dùng
    selector phổ quát để tránh phá font icon Material. */
 .chat-home-link {
-    display: block;
-    margin-top: 0.55rem;
-    padding: 0.58rem 1rem;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 52px;
+    height: 52px;
+    margin: 0.55rem auto 0;
+    padding: 0;
     border: 1px solid rgba(255, 107, 94, 0.75);
-    border-radius: 12px;
+    border-radius: 999px;
     background: linear-gradient(135deg, #7DD3FC, #0EA5E9 55%, #0284C7);
     box-shadow: 0 8px 22px rgba(255, 107, 94, 0.22);
     color: #1A1405 !important;
@@ -479,6 +536,26 @@ div[data-testid="stPlotlyChart"] {
     transform: translateY(-1px);
     filter: brightness(1.05);
     box-shadow: 0 12px 28px rgba(255, 107, 94, 0.32);
+}
+/* Ký hiệu SVG vẽ tay (chỉ mũi tên quay lại):
+   emoji 💬 render mờ như cục mây trên một số máy nên không dùng. */
+.chat-home-icon {
+    flex: 0 0 auto;
+    width: 36px;
+    height: 36px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 999px;
+    background: #FFFFFF;
+    box-shadow: 0 2px 8px rgba(15, 42, 67, 0.25);
+}
+.chat-home-icon {
+    color: #D93F30;
+    font-family: 'Segoe UI', system-ui, sans-serif;
+    font-size: 24px;
+    font-weight: 800;
+    line-height: 1;
 }
 
 @media (max-width: 760px) {
@@ -593,11 +670,17 @@ if st.sidebar.button(tr("↻ Cập nhật dữ liệu thị trường", "↻ Upd
                 interval_minutes=AUTO_REFRESH_INTERVAL_MINUTES,
                 force=True,
             )
-    except (OSError, RuntimeError, TimeoutError, ValueError) as error:
-        st.error(f"Không thể cập nhật thị trường: {error}")
+    except (OSError, RuntimeError, TimeoutError, ValueError):
+        st.error(tr(
+            "Chưa cập nhật được dữ liệu thị trường. " + USER_REFRESH_ERROR_MESSAGE,
+            "Market data could not be updated yet. The previous model is kept and the app will retry on the next refresh.",
+        ))
     else:
         if manual_status.get("status") == "error":
-            st.error(f"Cập nhật thất bại: {manual_status.get('message', 'Lỗi không rõ')}")
+            st.error(tr(
+                "Chưa cập nhật được dữ liệu thị trường. " + USER_REFRESH_ERROR_MESSAGE,
+                "Market data could not be updated yet. The previous model is kept and the app will retry on the next refresh.",
+            ))
         else:
             st.cache_data.clear()
             st.rerun()
@@ -610,10 +693,15 @@ refresh_schedule = (
 )
 st.sidebar.caption(tr(f"Tự cập nhật: {refresh_schedule} khi dashboard mở", f"Auto-refresh: {refresh_schedule} while the dashboard is open"))
 if auto_refresh_status.get("status") == "error":
-    st.sidebar.warning(
-        "Lần cập nhật tự động gần nhất thất bại: "
-        + str(auto_refresh_status.get("message", ""))[:220]
-    )
+    # Chỉ hiện câu thân thiện; chi tiết kỹ thuật nằm trong
+    # data/auto_refresh_status.json, không đưa lên sidebar.
+    st.sidebar.warning(tr(
+        "Lần cập nhật tự động gần nhất chưa thành công. "
+        + USER_REFRESH_ERROR_MESSAGE,
+        "The latest automatic refresh did not succeed. "
+        "The previous model is kept and the app will retry "
+        "on the next refresh.",
+    ))
 elif auto_refresh_status.get("last_success_utc"):
     st.sidebar.caption(f"Lần kiểm tra tự động thành công gần nhất (UTC): {auto_refresh_status['last_success_utc']}")
 with st.sidebar.expander(tr("Chất lượng và độ mới dữ liệu", "Data quality and freshness")):
@@ -719,9 +807,13 @@ else:
 # hoặc https://chat.tenmiencuaban.vn). Mặc định local như cũ.
 # Lưu ý: khác CHAT_API_URL (địa chỉ server-to-server để bot đẩy tín hiệu).
 CHAT_PUBLIC_URL = os.getenv("CHAT_PUBLIC_URL", "http://127.0.0.1:8000").strip().rstrip("/") or "http://127.0.0.1:8000"
+# Chỉ ký hiệu mũi tên quay lại, không chữ. Dùng ký tự ← thay SVG
+# vì bộ lọc HTML của Streamlit gỡ bỏ thẻ svg khi render.
+_CHAT_HOME_ICON = '<span class="chat-home-icon" aria-hidden="true">←</span>'
 st.sidebar.html(
     f'<a class="chat-home-link" href="{html.escape(CHAT_PUBLIC_URL, quote=True)}" '
-    'target="_blank" rel="noopener noreferrer">💬 Về KaratChat</a>'
+    'target="_blank" rel="noopener noreferrer" '
+    f'title="Về KaratChat" aria-label="Về KaratChat">{_CHAT_HOME_ICON}</a>'
 )
 
 

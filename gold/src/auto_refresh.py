@@ -11,6 +11,16 @@ from src.market_refresh import market_data_refresh_lock
 
 DEFAULT_REFRESH_INTERVAL_MINUTES = 24 * 60
 
+# Thông điệp duy nhất được hiện cho người dùng khi cập nhật lỗi.
+# Chi tiết kỹ thuật (loại lỗi, nguyên văn exception) chỉ nằm ở
+# trường "message" trong status file để tra cứu, không đưa lên
+# giao diện.
+USER_REFRESH_ERROR_MESSAGE = (
+    "Dữ liệu nguồn đang thiếu hoặc chưa tải được một chỉ số "
+    "nên app giữ nguyên mô hình cũ và sẽ tự thử lại ở lần "
+    "cập nhật sau."
+)
+
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
@@ -163,6 +173,7 @@ def run_refresh_if_due(
                 "message": (
                     f"{type(exc).__name__}: {exc}"
                 ),
+                "user_message": USER_REFRESH_ERROR_MESSAGE,
             }
 
             # Thử lại sớm hơn thay vì chờ đủ một giờ.
@@ -200,6 +211,7 @@ def run_refresh_if_due(
         }
 
         completed.pop("retry_after_utc", None)
+        completed.pop("user_message", None)
 
         _write_status(status_path, completed)
 

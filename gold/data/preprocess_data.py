@@ -214,10 +214,20 @@ def preprocess_gold_frame(df):
         np.nan,
     )
 
+    # Cột phụ trợ trống toàn bộ (nguồn của chỉ số đó lỗi/chưa có
+    # dữ liệu, ví dụ lợi suất 10Y) không được kéo theo việc loại
+    # bỏ mọi hàng: trước đây dropna trên cả cột trống cho ra bảng
+    # rỗng, nhánh dự phòng bên dưới giữ lại toàn bộ hàng kèm NaN,
+    # và huấn luyện sập với ValueError của GradientBoosting.
+    # Cột trống vẫn được giữ trong kết quả để giao diện báo
+    # "chưa có dữ liệu"; khâu huấn luyện sẽ tự loại cột đó khỏi
+    # đặc trưng. Chỉ loại hàng thiếu ở các cột có dữ liệu thật
+    # (giai đoạn khởi động của chỉ báo lăn, thiếu phiên đầu...).
     feature_columns = [
         column
         for column in df.columns
         if column != "Target"
+        and not df[column].isna().all()
     ]
 
     df_clean = (
