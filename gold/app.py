@@ -200,18 +200,41 @@ if df is None or df.empty:
     
 st.html("""
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:ital,wght@0,400;0,500;0,600;0,700;0,800;0,900;1,400;1,600&display=swap');
 
 /* ===== Hệ thiết kế Sky San Hô 14/12/2026: xanh da trời #0EA5E9 chính, san hô #FF6B5E điểm nhấn.
+   Phông chữ 15/12/2026: Be Vietnam Pro (thiết kế riêng cho tiếng Việt,
+   đủ dấu, nhiều độ đậm) nạp từ Google Fonts, dự phòng system-ui.
    Font CHỈ scope vào phần tử chữ — tuyệt đối không dùng selector
-   phổ quát (dấu sao) vì sẽ phá font icon Material của Streamlit. */
+   phổ quát (dấu sao) vì sẽ phá font icon Material của Streamlit
+   (icon upload/dropdown/stepper biến thành chữ chồng nhau). */
 h1, h2, h3, h4, h5, h6, p, label, li, td, th, input, textarea, select, button,
 [data-testid="stMarkdownContainer"],
 [data-testid="stCaptionContainer"],
 [data-testid="stMetricLabel"],
 [data-testid="stMetricValue"],
-[data-testid="stMetricDelta"] {
-    font-family: 'Be Vietnam Pro', 'Segoe UI', system-ui, sans-serif;
+[data-testid="stMetricDelta"],
+[data-testid="stWidgetLabel"],
+[data-testid="stAlert"],
+[data-testid="stExpander"] summary,
+[data-testid="stTabs"] [data-testid="stTab"],
+[data-testid="stToast"],
+[data-testid="stSidebar"] [data-testid="stMarkdownContainer"],
+[data-baseweb="select"],
+[data-baseweb="input"],
+[data-baseweb="textarea"],
+[role="listbox"] [role="option"],
+.market-header, .market-kicker, .market-title, .market-subtitle,
+.market-meta, .market-live, .market-stale, .section-kicker {
+    font-family: 'Be Vietnam Pro', 'Segoe UI', system-ui, -apple-system, sans-serif;
+}
+/* Số liệu giá thẳng cột, không nhảy bề rộng khi cập nhật. */
+[data-testid="stMetricValue"],
+[data-testid="stMetricDelta"],
+.market-meta, td, th,
+[data-testid="stNumberInput"] input {
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" 1;
 }
 
 .stApp {
@@ -220,6 +243,9 @@ h1, h2, h3, h4, h5, h6, p, label, li, td, th, input, textarea, select, button,
         radial-gradient(900px 600px at -10% 0%, rgba(38, 92, 158, 0.22), transparent 55%),
         linear-gradient(180deg, #0B1B2B 0%, #081726 45%, #071423 100%);
     color: #EDF3FA;
+    /* Chỉ làm mượt nét chữ, không đặt font-family ở đây. */
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
 }
 [data-testid="stHeader"] {
     background: rgba(6, 13, 24, 0.72);
@@ -231,7 +257,15 @@ h1, h2, h3, h4, h5, h6, p, label, li, td, th, input, textarea, select, button,
     padding-top: 2.6rem;
     padding-bottom: 4rem;
 }
-h1, h2, h3 { color: #F4F8FC; letter-spacing: -0.02em; font-weight: 700; }
+h1, h2, h3 { color: #F4F8FC; letter-spacing: -0.025em; font-weight: 800; }
+h4, h5, h6 { letter-spacing: -0.015em; font-weight: 700; }
+/* Streamlit đặt phông tiêu đề bằng class riêng có độ ưu tiên cao hơn
+   selector phần tử, nên phải khẳng định lại ở đây (vẫn scope tiêu đề). */
+h1, h2, h3, h4, h5, h6 {
+    font-family: 'Be Vietnam Pro', 'Segoe UI', system-ui, sans-serif !important;
+}
+h1, h2, h3 { font-weight: 800 !important; }
+h4, h5, h6 { font-weight: 700 !important; }
 h2 { font-size: 1.35rem !important; margin-top: 1.7rem !important; }
 h3 { font-size: 1.08rem !important; }
 [data-testid="stCaptionContainer"] { color: #93A9BF; }
@@ -293,6 +327,7 @@ hr { border-color: rgba(148, 184, 220, 0.14) !important; }
     -webkit-backdrop-filter: blur(12px);
 }
 [data-testid="stTabs"] [data-testid="stTab"] {
+    font-family: 'Be Vietnam Pro', 'Segoe UI', system-ui, sans-serif;
     color: #A9BFD4;
     font-weight: 600;
     padding: 0.62rem 1.15rem;
@@ -318,6 +353,7 @@ hr { border-color: rgba(148, 184, 220, 0.14) !important; }
 .stButton > button,
 [data-testid="stDownloadButton"] > button,
 [data-testid="stFileUploader"] button {
+    font-family: 'Be Vietnam Pro', 'Segoe UI', system-ui, sans-serif !important;
     border-radius: 12px;
     border: 1px solid rgba(148, 184, 220, 0.28);
     background: linear-gradient(150deg, rgba(28, 50, 80, 0.9), rgba(14, 29, 50, 0.9));
@@ -340,6 +376,7 @@ hr { border-color: rgba(148, 184, 220, 0.14) !important; }
 [data-testid="stSelectbox"] > div > div,
 [data-testid="stNumberInput"] > div > div,
 [data-testid="stTextInput"] > div > div {
+    font-family: 'Be Vietnam Pro', 'Segoe UI', system-ui, sans-serif;
     background: rgba(10, 22, 40, 0.78);
     border: 1px solid rgba(148, 184, 220, 0.24);
     border-radius: 12px;
